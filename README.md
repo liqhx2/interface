@@ -7,10 +7,26 @@ desktop **one approved step at a time**, with a kill switch you can always reach
 > keyboard input. Read the security model below before you use it, and keep
 > "Approve each action" on.
 
+## Download
+
+Get the latest build from the
+[**Releases page**](https://github.com/sevinOG/interface/releases/latest):
+download `Interface-0.1.0-win64.zip`, unzip it anywhere, and run
+`Interface.exe`. No Python is needed.
+
+- Windows 10/11, 64-bit.
+- The exe is **not code-signed**, so Windows SmartScreen may warn you. Click
+  **More info**, then **Run anyway**. You can compare the zip's SHA256 with the
+  one in the release notes first.
+- Keep the whole unzipped folder together: `Interface.exe` (the window) and
+  `interface-cli.exe` (what an agent runs) share the files next to them.
+
 ## Requirements
 
+To run the downloaded release you only need Windows 10/11 x64. To run from source or build:
+
 - Windows 10/11
-- Python 3.11+ (to run from source or build)
+- Python 3.11+
 - [PySide6](https://doc.qt.io/qtforpython-6/) (installed by `requirements.txt`)
 
 ## Run
@@ -46,6 +62,58 @@ Tests (no real screen or input is used, they also run on Linux/macOS):
 ```
 python -m pytest tests -q
 ```
+
+## Setting up with an AI agent
+
+Interface does not talk to a model itself. It is the window you watch plus a
+command-line tool, `interface-cli.exe`, that an agent runs one command at a
+time. Any agent that can run shell commands on your PC can use it (Grok Bot,
+Claude Code, Cursor, and so on).
+
+**1. You (once):** unzip the release, or build from source (see Build below),
+and start `Interface.exe`. Leave the window open. Actions are refused while
+the window is closed, paused, or killed.
+
+**2. Tell your agent something like this:**
+
+> Interface is running on this PC. Use `interface-cli.exe` (in
+> `<path to the Interface folder>`) to see and control the desktop. Each call
+> prints one JSON line and exits 0 (ok), 1 (error) or 2 (refused or denied).
+> Start with `interface-cli status`, then `interface-cli screenshot` and look at
+> the saved image. Click coordinates are pixels of that last screenshot. Take a
+> new screenshot after anything changes. The human approves every action in the
+> Interface window, so describe what you are about to do and wait; an approval
+> request expires after 90 seconds. Never try to approve your own actions.
+
+**3. The commands** (these are all of them):
+
+| Command | What it does |
+|---|---|
+| `status` | window, pause, kill and approve-each state (no approval needed) |
+| `log -n N` | the last N actions (no approval needed) |
+| `screenshot [--out F] [--window T] [--controls] [--max-width N] [--scale F] [--no-cursor]` | save a PNG of the desktop or one window |
+| `windows` | list visible window titles |
+| `focus TITLE` | bring a window to the front |
+| `click X Y [--button right] [--double]` | click at a point of the last screenshot |
+| `move X Y`, `drag X Y X2 Y2` | move the pointer, or left-drag |
+| `scroll --dy N [--at X Y]` | wheel notches (negative scrolls down) |
+| `type TEXT`, `paste TEXT` | type or paste text (also `--text-file F` or `--stdin`; `--text-file` is the safest from PowerShell) |
+| `key "ctrl+s"` | press a key or chord |
+| `bridge list`, `bridge pull [--wait S]`, `bridge reply --id ID --text T` | the Grok Bot mailbox (described at the end of the security model below) |
+
+`click`, `move`, `drag` and `scroll --at` take `--screen` (raw screen pixels) or
+`--space WxH` (coordinates as shown in a viewer that scaled the screenshot).
+Run `interface-cli <command> -h` for the exact options.
+
+**4. You approve each step.** With "Approve each action" on (the default), the
+window shows what the agent wants to do, with Approve and Deny buttons. KILL
+(or the Pause/Break key) stops all access at once. Turning approve-each off,
+re-arming after a kill, `paste` and `bridge reply` need an explicit
+confirmation in the window (Windows Hello where it is set up). Read
+the security model below before you relax any of this.
+
+Interface adds no model and no network service. Where the agent gets its
+screenshots and decisions from is up to the agent.
 
 ## What it is
 
