@@ -3,16 +3,20 @@
 Everything lives in one folder for this Windows user:
     %LOCALAPPDATA%\\Interface\\   (override with INTERFACE_HOME)
 
-    control.json      paused / killed / approve_each, written only by the window
-    gui.json          heartbeat from the window: pid, time, hwnd, window rect
-    log.jsonl         one line per action, append-only
-    last_shot.json    geometry of the last screenshot, so x,y map to the screen
-    shots\\            screenshots written by `screenshot`
-    bridge\\           the Grok Bot (bridge) provider mailbox
+    control.json         live paused / killed / approve_each, written by the window
+    approve_each.dpapi   restart preference for approve-each; GUI-only, DPAPI
+    gui.json             heartbeat from the window: pid, time, hwnd, window rect
+    log.jsonl            one line per action, append-only
+    last_shot.json       geometry of the last screenshot, so x,y map to the screen
+    shots\\               screenshots written by `screenshot`
+    bridge\\              the Grok Bot (bridge) provider mailbox
 
 Approvals are not stored here. A decisions\\*.json file, or an "approved"
 field in control.json or gui.json, is ignored. The window answers over the
-named pipe and keeps that answer in memory.
+named pipe and keeps that answer in memory. Kill and Pause stay in the
+window's memory across a session and are not restored on launch.
+approve_each in control.json is a live mirror only; the restart value is
+read from approve_each.dpapi by the GUI, never by the CLI.
 
 No credentials are ever written here. Nothing here opens a socket.
 The folder is rejected when a symlink or junction would point it somewhere

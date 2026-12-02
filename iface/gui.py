@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, hello, state
+from . import __version__, hello, prefs, state
 from .approvals import ApprovalOffice, PipeServer
 from .identity import APP_USER_MODEL_ID, acquire_single_instance, windows_mutex
 
@@ -108,14 +109,21 @@ class InterfaceWindow(QMainWindow):
         if not self._icon.isNull():
             self.setWindowIcon(self._icon)
         self.control = state.Control.load()
-        # A fresh window starts un-killed and un-paused, with approve-each on.
-        # Restarting Interface clears a previous Kill. That is intended: opening
-        # the window is the user's act, and control.json cannot keep the kill.
-        self.approve_each = True
+        # A fresh window starts un-killed and un-paused. Restarting Interface
+        # clears a previous Kill. That is intended: opening the window is the
+        # user's act, and control.json cannot keep the kill or pause.
+        # Approve-each is restored from the GUI-only DPAPI preference. A
+        # missing or unverifiable value, or any file the CLI can write, is ON.
+        loaded = prefs.load_pref()
+        self.approve_each = loaded.approve_each
+        self._saved_approve_each_off = not loaded.approve_each
+        self._saved_off_at = None if loaded.approve_each else loaded.saved_at
+        self._pref_warning = ""
+        self._pending_off_token = ""
         self.killed = False
         self.paused = False
         self._hello_nonce = ""
-        self.control.approve_each = True
+        self.control.approve_each = self.approve_each
         self.control.killed = False
         self.control.paused = False
         self.control.save()
@@ -125,7 +133,7 @@ class InterfaceWindow(QMainWindow):
         self.log_offset = 0
         self.current: dict | None = None  # approval being shown, held in memory
         self.office = ApprovalOffice()
-        self.office.approve_each = True
+        self.office.approve_each = self.approve_each
         self.office.killed = False
         self.office.paused = False
         self._hello_bus = _HelloSignal(self)
@@ -176,6 +184,12 @@ class InterfaceWindow(QMainWindow):
         self.pipe_lab.setStyleSheet("color: #ff5866;")
         self.pipe_lab.hide()
         lay.addWidget(self.pipe_lab)
+        self.pref_lab = QLabel("")
+        self.pref_lab.setObjectName("ApproveEachPref")
+        self.pref_lab.setWordWrap(True)
+        self.pref_lab.setStyleSheet("color: #f5c97a; font-weight: 700;")
+        self.pref_lab.hide()
+        lay.addWidget(self.pref_lab)
 
         row = QHBoxLayout()
         self.pause_btn = _no_focus(QPushButton("Pause"))
@@ -185,7 +199,7 @@ class InterfaceWindow(QMainWindow):
         self.rearm_btn.clicked.connect(self.rearm)
         row.addWidget(self.rearm_btn)
         self.approve_box = _no_focus(QCheckBox("Approve each action"))
-        self.approve_box.setChecked(True)
+        self.approve_box.setChecked(self.approve_each)
         self.approve_box.toggled.connect(self.set_approve_each)
         row.addWidget(self.approve_box)
         self.top_box = _no_focus(QCheckBox("Always on top"))
@@ -254,6 +268,8 @@ class InterfaceWindow(QMainWindow):
         self._tray()
         self._clear_stale()
         self._log_line(time.time(), "interface", "open", "window opened; access follows the switches above")
+        if self._saved_approve_each_off:
+            state.log_event("interface", "setting", prefs.off_banner_text(self._saved_off_at))
 
         self.beat_timer = QTimer(self)
         self.beat_timer.timeout.connect(self.heartbeat)
@@ -316,9 +332,11 @@ class InterfaceWindow(QMainWindow):
 
     def kill(self) -> None:
         self._epoch += 1
+        self._pending_off_token = ""
         self.killed = True
         self.office.killed = True
-        self._save()
+        # Persist ON so a restart cannot resume unattended mode without Hello.
+        self._apply_approve_each(True, persist=True)
         self.office.cancel_all("refused: killed")
         self.current = None
         state.log_event("interface", "killed", "kill switch pressed")
@@ -351,21 +369,65 @@ class InterfaceWindow(QMainWindow):
         state.log_event("interface", "paused" if self.paused else "resumed", "")
 
     def set_approve_each(self, on: bool) -> None:
-        if on or self._hello_opt_out:
-            self._apply_approve_each(bool(on))
+        if on:
+            # Turning it on needs no PIN and is saved right away.
+            self._pending_off_token = ""
+            self._apply_approve_each(True, persist=True)
             return
-        self._start_hello("approve_each", "turn off approve-each so actions run without a click")
+        if self._hello_opt_out:
+            # Session opt-out can turn it off for this window only.
+            # Saving "off" still requires a successful Hello prompt.
+            self._pending_off_token = ""
+            self._apply_approve_each(False, persist=False)
+            return
+        token = uuid.uuid4().hex
+        self._pending_off_token = token
+        self._start_hello(f"approve_each:{token}", "turn off approve-each so actions run without a click")
 
-    def _apply_approve_each(self, on: bool) -> None:
+    def _apply_approve_each(self, on: bool, persist: bool = True) -> None:
         self.approve_each = bool(on)
         self.office.approve_each = bool(on)
+        if persist:
+            written = prefs.save_approve_each(bool(on))
+            if written:
+                self._saved_approve_each_off = not bool(on)
+                self._saved_off_at = time.time() if not on else None
+                self._pref_warning = ""
+                state.log_event("interface", "setting", f"approve each action {'on' if on else 'off'}")
+            elif on:
+                # A failed save of ON tries to delete the file. If a verified
+                # OFF is still on disk, say so and keep the saved-off flag.
+                if not prefs.load_approve_each():
+                    self._saved_approve_each_off = True
+                    self._pref_warning = "could not clear saved OFF; the next launch will be OFF"
+                    state.log_event("interface", "error", self._pref_warning)
+                else:
+                    self._saved_approve_each_off = False
+                    self._saved_off_at = None
+                    self._pref_warning = ""
+                    state.log_event("interface", "setting", "approve each action on")
+            else:
+                self._pref_warning = "approve each action off (not saved: the next launch will be ON)"
+                state.log_event("interface", "setting", self._pref_warning)
+        else:
+            state.log_event("interface", "setting", "approve each action off (this session only)")
         self._save()
-        state.log_event("interface", "setting", f"approve each action {'on' if on else 'off'}")
+
+    def _approve_each_action(self, action: str) -> str:
+        """Return the pending-off token from a Hello action, or ''."""
+        if action == "approve_each" or action.startswith("approve_each:"):
+            return action.split(":", 1)[1] if ":" in action else ""
+        return ""
 
     def _revert_approve_box(self) -> None:
         self.approve_box.blockSignals(True)
         self.approve_box.setChecked(self.approve_each)
         self.approve_box.blockSignals(False)
+
+    def _clear_pending_off(self, action: str) -> None:
+        token = self._approve_each_action(action)
+        if not token or token == self._pending_off_token:
+            self._pending_off_token = ""
 
     def set_on_top(self, on: bool) -> None:
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(on))
@@ -394,8 +456,18 @@ class InterfaceWindow(QMainWindow):
             self.tray_pause.setText("Resume" if self.paused else "Pause")
             self.tray.setToolTip(f"{APP_TITLE} · {text}")
         self.approve_box.blockSignals(True)
-        self.approve_box.setChecked(self.approve_each)
+        # Keep the box unticked while Hello is pending so the 250 ms refresh
+        # cannot re-tick it and the user can see that off is in progress.
+        self.approve_box.setChecked(False if self._pending_off_token else self.approve_each)
         self.approve_box.blockSignals(False)
+        if self._pref_warning:
+            self.pref_lab.setText(self._pref_warning)
+            self.pref_lab.show()
+        elif not self.approve_each and self._saved_approve_each_off:
+            self.pref_lab.setText(prefs.off_banner_text(self._saved_off_at))
+            self.pref_lab.show()
+        else:
+            self.pref_lab.hide()
 
     # --- approval ------------------------------------------------------------
 
@@ -475,14 +547,16 @@ class InterfaceWindow(QMainWindow):
             state.log_event("interface", "error", message)
             if nonce:
                 self.office.decide(nonce, False, f"refused: {message}")
-            if action == "approve_each":
+            if self._approve_each_action(action) or action.startswith("approve_each"):
+                self._clear_pending_off(action)
                 self._revert_approve_box()
             return
         if status != "ok":
             state.log_event("interface", "error", message)
             if nonce:
                 self.office.decide(nonce, False, f"refused: {message}")
-            if action == "approve_each":
+            if self._approve_each_action(action) or action.startswith("approve_each") or action == "approve_each":
+                self._clear_pending_off(action)
                 self._revert_approve_box()
             return
         if nonce:
@@ -491,7 +565,13 @@ class InterfaceWindow(QMainWindow):
         if action == "rearm":
             self._rearm_now()
             return
-        if action == "approve_each":
+        if action == "approve_each" or action.startswith("approve_each:"):
+            token = self._approve_each_action(action)
+            if not token or token != self._pending_off_token:
+                self._clear_pending_off(action)
+                self._revert_approve_box()
+                return
+            self._pending_off_token = ""
             self._apply_approve_each(False)
 
     # --- timers --------------------------------------------------------------
