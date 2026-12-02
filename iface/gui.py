@@ -1,0 +1,621 @@
+"""The Interface window: live log, Pause, a big Kill switch, and approve-each.
+
+While this window is open it writes a heartbeat. interface-cli refuses every
+action when the heartbeat is stale, so closing the window turns Grok Bot's
+access off. The approve, re-arm, and pause controls take mouse clicks only
+(no keyboard focus), and interface-cli refuses clicks on this window and keys
+while it is focused, so the assistant cannot approve or re-arm itself.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__, hello, state
+from .approvals import ApprovalOffice, PipeServer
+from .identity import APP_USER_MODEL_ID, acquire_single_instance, windows_mutex
+
+APP_TITLE = "Interface"
+VK_PAUSE = 0x13  # Pause/Break = panic key, kills from anywhere
+
+STYLE = """
+QWidget { background: #121018; color: #e6e3ef; font-family: 'Segoe UI'; font-size: 13px; }
+QFrame#Panel { background: #1b1826; border: 1px solid #2c2840; border-radius: 10px; }
+QPlainTextEdit { background: #0d0b12; border: 1px solid #2c2840; border-radius: 8px; font-family: Consolas, monospace; font-size: 12px; }
+QPushButton { background: #262238; border: 1px solid #3a3456; border-radius: 8px; padding: 8px 14px; }
+QPushButton:hover { background: #302a48; }
+QPushButton#Kill { background: #b3202e; border: 2px solid #ff5866; color: white; font-size: 22px; font-weight: 800; padding: 18px; }
+QPushButton#Kill:hover { background: #d12a3a; }
+QPushButton#Approve { background: #1f6b44; border: 1px solid #39b779; font-weight: 700; }
+QPushButton#Deny { background: #6b1f2a; border: 1px solid #b73946; font-weight: 700; }
+QLabel#State { font-size: 18px; font-weight: 800; }
+QLabel#Dim { color: #8b8c9a; }
+"""
+
+
+def load_app_icon() -> QIcon:
+    """Interface's own icon, from the package assets. Empty if it is missing."""
+    from .paths import asset
+
+    icon = QIcon()
+    try:
+        ico = asset("assets", "interface.ico") or asset("interface.ico")
+        png = asset("assets", "interface.png") or asset("interface.png")
+        if ico:
+            icon = QIcon(str(ico))
+        if png:
+            icon.addFile(str(png))
+    except Exception:
+        return QIcon()
+    return icon
+
+
+def _hwnd_rect(hwnd: int):
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        from .hands import window_physical_rect
+
+        return window_physical_rect(hwnd)
+    except Exception:
+        return None
+
+
+def _pause_key_down() -> bool:
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    return bool(ctypes.windll.user32.GetAsyncKeyState(VK_PAUSE) & 0x8000)
+
+
+def _no_focus(w):
+    w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    return w
+
+
+class _HelloSignal(QObject):
+    """Hop from the Hello worker back onto the Qt thread. No sleeping here."""
+
+    finished = Signal(int, str, str, str)
+
+
+class InterfaceWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.setMinimumSize(560, 640)
+        self._icon = load_app_icon()
+        if not self._icon.isNull():
+            self.setWindowIcon(self._icon)
+        self.control = state.Control.load()
+        # A fresh window starts un-killed and un-paused, with approve-each on.
+        # Restarting Interface clears a previous Kill. That is intended: opening
+        # the window is the user's act, and control.json cannot keep the kill.
+        self.approve_each = True
+        self.killed = False
+        self.paused = False
+        self._hello_nonce = ""
+        self.control.approve_each = True
+        self.control.killed = False
+        self.control.paused = False
+        self.control.save()
+        self._hello_opt_out = False
+        self._epoch = 0
+        self._closing = False
+        self.log_offset = 0
+        self.current: dict | None = None  # approval being shown, held in memory
+        self.office = ApprovalOffice()
+        self.office.approve_each = True
+        self.office.killed = False
+        self.office.paused = False
+        self._hello_bus = _HelloSignal(self)
+        self._hello_bus.finished.connect(self._on_hello_finished)
+        self._pipe: PipeServer | None = None
+        if sys.platform.startswith("win"):
+            try:
+                self._pipe = PipeServer(self.office)
+                self._pipe.start()
+            except Exception as exc:
+                state.log_event("interface", "error", f"approval pipe did not start: {exc}")
+
+        root = QWidget()
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        if not self._icon.isNull():
+            mark = QLabel()
+            mark.setPixmap(self._icon.pixmap(22, 22))
+            head.addWidget(mark)
+        brand = QLabel(f"Interface  ·  v{__version__}")
+        brand.setObjectName("Brand")
+        brand.setStyleSheet("font-weight: 700; font-size: 15px;")
+        head.addWidget(brand)
+        head.addStretch()
+        self.state_lab = QLabel()
+        self.state_lab.setObjectName("State")
+        head.addWidget(self.state_lab)
+        lay.addLayout(head)
+
+        self.kill_btn = _no_focus(QPushButton("KILL  —  stop all access"))
+        self.kill_btn.setObjectName("Kill")
+        self.kill_btn.clicked.connect(self.kill)
+        lay.addWidget(self.kill_btn)
+        self.hello_lab = QLabel("")
+        self.hello_lab.setWordWrap(True)
+        self.hello_lab.setStyleSheet("color: #f5c97a;")
+        self.hello_lab.hide()
+        lay.addWidget(self.hello_lab)
+        self.hello_opt = _no_focus(QPushButton("Continue this session without Windows Hello"))
+        self.hello_opt.clicked.connect(self._opt_out_hello)
+        self.hello_opt.hide()
+        lay.addWidget(self.hello_opt)
+        self.pipe_lab = QLabel("")
+        self.pipe_lab.setWordWrap(True)
+        self.pipe_lab.setStyleSheet("color: #ff5866;")
+        self.pipe_lab.hide()
+        lay.addWidget(self.pipe_lab)
+
+        row = QHBoxLayout()
+        self.pause_btn = _no_focus(QPushButton("Pause"))
+        self.pause_btn.clicked.connect(self.toggle_pause)
+        row.addWidget(self.pause_btn)
+        self.rearm_btn = _no_focus(QPushButton("Re-arm"))
+        self.rearm_btn.clicked.connect(self.rearm)
+        row.addWidget(self.rearm_btn)
+        self.approve_box = _no_focus(QCheckBox("Approve each action"))
+        self.approve_box.setChecked(True)
+        self.approve_box.toggled.connect(self.set_approve_each)
+        row.addWidget(self.approve_box)
+        self.top_box = _no_focus(QCheckBox("Always on top"))
+        self.top_box.toggled.connect(self.set_on_top)
+        row.addWidget(self.top_box)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.ask_panel = QFrame()
+        self.ask_panel.setObjectName("Panel")
+        ap = QVBoxLayout(self.ask_panel)
+        self.ask_title = QLabel("Grok Bot wants to:")
+        self.ask_title.setStyleSheet("font-weight: 700; color: #f5c97a;")
+        ap.addWidget(self.ask_title)
+        self.ask_text = QLabel()
+        self.ask_text.setWordWrap(True)
+        self.ask_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ap.addWidget(self.ask_text)
+        ar = QHBoxLayout()
+        self.approve_btn = _no_focus(QPushButton("Approve"))
+        self.approve_btn.setObjectName("Approve")
+        self.approve_btn.clicked.connect(lambda: self.answer(True))
+        self.deny_btn = _no_focus(QPushButton("Deny"))
+        self.deny_btn.setObjectName("Deny")
+        self.deny_btn.clicked.connect(lambda: self.answer(False))
+        ar.addWidget(self.approve_btn)
+        ar.addWidget(self.deny_btn)
+        ar.addStretch()
+        self.queue_lab = QLabel()
+        self.queue_lab.setObjectName("Dim")
+        ar.addWidget(self.queue_lab)
+        ap.addLayout(ar)
+        lay.addWidget(self.ask_panel)
+
+        mid = QHBoxLayout()
+        self.shot_lab = QLabel("no screenshot yet")
+        self.shot_lab.setObjectName("Dim")
+        self.shot_lab.setFixedSize(240, 150)
+        self.shot_lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shot_lab.setStyleSheet("border: 1px solid #2c2840; border-radius: 8px;")
+        mid.addWidget(self.shot_lab)
+        info = QVBoxLayout()
+        self.bridge_lab = QLabel()
+        self.bridge_lab.setWordWrap(True)
+        info.addWidget(self.bridge_lab)
+        hint = QLabel(
+            "Closing this window turns access off.\n"
+            "Pause/Break key = KILL from anywhere.\n"
+            "F12 stops typing mid-string.\n"
+            "No network listener. No keys stored."
+        )
+        hint.setObjectName("Dim")
+        info.addWidget(hint)
+        info.addStretch()
+        mid.addLayout(info)
+        lay.addLayout(mid)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        self.log_view.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        lay.addWidget(self.log_view, 1)
+        self.setCentralWidget(root)
+
+        self._shot_path = ""
+        self._tray()
+        self._clear_stale()
+        self._log_line(time.time(), "interface", "open", "window opened; access follows the switches above")
+
+        self.beat_timer = QTimer(self)
+        self.beat_timer.timeout.connect(self.heartbeat)
+        self.beat_timer.start(1000)
+        self.poll_timer = QTimer(self)
+        self.poll_timer.timeout.connect(self.poll)
+        self.poll_timer.start(250)
+        self.panic_timer = QTimer(self)
+        self.panic_timer.timeout.connect(self.check_panic)
+        self.panic_timer.start(60)
+        self.refresh_state()
+        self.heartbeat()
+
+    # --- tray ----------------------------------------------------------------
+
+    def _tray(self) -> None:
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self._icon.isNull():
+            pm = QPixmap(32, 32)
+            pm.fill(QColor("#2dd4bf"))
+            tray_icon = QIcon(pm)
+        else:
+            tray_icon = self._icon
+        self.tray = QSystemTrayIcon(tray_icon, self)
+        self.tray.setToolTip(APP_TITLE)
+        menu = QMenu()
+        show = QAction("Show Interface", self)
+        show.triggered.connect(self.bring_up)
+        menu.addAction(show)
+        self.tray_pause = QAction("Pause", self)
+        self.tray_pause.triggered.connect(self.toggle_pause)
+        menu.addAction(self.tray_pause)
+        kill = QAction("KILL", self)
+        kill.triggered.connect(self.kill)
+        menu.addAction(kill)
+        menu.addSeparator()
+        quit_ = QAction("Quit (turns access off)", self)
+        quit_.triggered.connect(self.close)
+        menu.addAction(quit_)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda *_: self.bring_up())
+        self.tray.show()
+        self._tray_menu = menu
+
+    def bring_up(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    # --- switches ------------------------------------------------------------
+
+    def _save(self) -> None:
+        self.control.killed = self.killed
+        self.control.paused = self.paused
+        self.control.approve_each = self.approve_each
+        self.control.save()
+        self.refresh_state()
+
+    def kill(self) -> None:
+        self._epoch += 1
+        self.killed = True
+        self.office.killed = True
+        self._save()
+        self.office.cancel_all("refused: killed")
+        self.current = None
+        state.log_event("interface", "killed", "kill switch pressed")
+        if self.tray:
+            self.tray.showMessage(APP_TITLE, "Killed. Grok Bot has no access until you re-arm.")
+
+    def rearm(self) -> None:
+        if self._hello_opt_out:
+            self._rearm_now()
+            return
+        self._start_hello("rearm", "re-arm Interface and allow actions again")
+
+    def _rearm_now(self) -> None:
+        self.killed = False
+        self.paused = False
+        self.office.killed = False
+        self.office.paused = False
+        self._save()
+        state.log_event("interface", "armed", "re-armed by the user")
+
+    def toggle_pause(self) -> None:
+        self.paused = not self.paused
+        self.office.paused = self.paused
+        self._save()
+        if self.paused:
+            # Drop the waiter now. Otherwise the server sits until the 90s
+            # expiry and then writes to a CLI that already closed.
+            self.office.cancel_all("refused: Interface is paused by the user")
+            self.current = None
+        state.log_event("interface", "paused" if self.paused else "resumed", "")
+
+    def set_approve_each(self, on: bool) -> None:
+        if on or self._hello_opt_out:
+            self._apply_approve_each(bool(on))
+            return
+        self._start_hello("approve_each", "turn off approve-each so actions run without a click")
+
+    def _apply_approve_each(self, on: bool) -> None:
+        self.approve_each = bool(on)
+        self.office.approve_each = bool(on)
+        self._save()
+        state.log_event("interface", "setting", f"approve each action {'on' if on else 'off'}")
+
+    def _revert_approve_box(self) -> None:
+        self.approve_box.blockSignals(True)
+        self.approve_box.setChecked(self.approve_each)
+        self.approve_box.blockSignals(False)
+
+    def set_on_top(self, on: bool) -> None:
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(on))
+        self.show()
+
+    def refresh_state(self) -> None:
+        if self.office.pipe_down:
+            text, color = "NO PIPE", "#ff5866"
+        elif self.killed:
+            text, color = "KILLED", "#ff5866"
+        elif self.paused:
+            text, color = "PAUSED", "#f5c97a"
+        else:
+            text, color = "ARMED", "#8fd4a8"
+        self.state_lab.setText(text)
+        self.state_lab.setStyleSheet(f"color: {color};")
+        self.rearm_btn.setVisible(self.killed)
+        self.pause_btn.setEnabled(not self.killed)
+        self.pause_btn.setText("Resume" if self.paused else "Pause")
+        if self.office.pipe_down:
+            self.pipe_lab.setText(self.office.pipe_down)
+            self.pipe_lab.show()
+        else:
+            self.pipe_lab.hide()
+        if self.tray:
+            self.tray_pause.setText("Resume" if self.paused else "Pause")
+            self.tray.setToolTip(f"{APP_TITLE} · {text}")
+        self.approve_box.blockSignals(True)
+        self.approve_box.setChecked(self.approve_each)
+        self.approve_box.blockSignals(False)
+
+    # --- approval ------------------------------------------------------------
+
+    def answer(self, approved: bool) -> None:
+        if not self.current or self._hello_nonce:
+            return
+        nonce = str(self.current.get("nonce") or "")
+        kind = str(self.current.get("kind") or "")
+        summary = str(self.current.get("summary") or kind)
+        self.current = None
+        if not approved:
+            self.office.decide(nonce, False, "denied by the user")
+            self.poll()
+            return
+        if hello.needs_hello(kind) and not self._hello_opt_out:
+            self._hello_nonce = nonce
+            self.poll()
+            self._start_hello(f"grant:{nonce}", summary)
+            return
+        self._grant(nonce)
+        self.poll()
+
+    def _grant(self, nonce: str) -> None:
+        from .approvals import session_block
+
+        why = session_block(self.office)
+        if why or self._closing:
+            self.office.decide(nonce, False, why or "refused: Interface closed")
+            return
+        self.office.decide(nonce, True, "approved")
+
+    def _opt_out_hello(self) -> None:
+        """One-time, this window only. Not stored in control.json."""
+        self._hello_opt_out = True
+        self.office.hello_opt_out = True
+        self.hello_opt.hide()
+        self.hello_lab.setText("Windows Hello is off for this session. Restart Interface to turn it back on.")
+        self.hello_lab.show()
+        state.log_event("interface", "setting", "Windows Hello opt-out for this session")
+
+    def _show_hello_gap(self, message: str) -> None:
+        self.office.hello_note = message
+        self.hello_lab.setText(message)
+        self.hello_lab.show()
+        if not self._hello_opt_out:
+            self.hello_opt.show()
+
+    def _start_hello(self, action: str, summary: str) -> None:
+        epoch = self._epoch
+        hwnd = int(self.winId())
+        self.office.hwnd = hwnd
+
+        def worker() -> None:
+            try:
+                hello.confirm_for_window(hwnd, summary)
+                status, message = "ok", ""
+            except hello.HelloAPIError as exc:
+                status, message = "api", str(exc)
+            except hello.HelloUnavailable as exc:
+                status, message = "unavailable", str(exc)
+            except hello.HelloError as exc:
+                status, message = "denied", str(exc)
+            self._hello_bus.finished.emit(epoch, status, message, action)
+
+        threading.Thread(target=worker, name="interface-hello", daemon=True).start()
+
+    def _on_hello_finished(self, epoch: int, status: str, message: str, action: str) -> None:
+        nonce = action.split(":", 1)[1] if action.startswith("grant:") else ""
+        if nonce:
+            self._hello_nonce = ""
+        if self._closing or epoch != self._epoch:
+            if nonce:
+                self.office.decide(nonce, False, "refused: Interface changed during Windows Hello")
+            return
+        if status in ("unavailable", "api"):
+            self._show_hello_gap(message)
+            state.log_event("interface", "error", message)
+            if nonce:
+                self.office.decide(nonce, False, f"refused: {message}")
+            if action == "approve_each":
+                self._revert_approve_box()
+            return
+        if status != "ok":
+            state.log_event("interface", "error", message)
+            if nonce:
+                self.office.decide(nonce, False, f"refused: {message}")
+            if action == "approve_each":
+                self._revert_approve_box()
+            return
+        if nonce:
+            self._grant(nonce)
+            return
+        if action == "rearm":
+            self._rearm_now()
+            return
+        if action == "approve_each":
+            self._apply_approve_each(False)
+
+    # --- timers --------------------------------------------------------------
+
+    def heartbeat(self) -> None:
+        hwnd = int(self.winId())
+        self.office.hwnd = hwnd
+        state.Heartbeat(pid=os.getpid(), ts=time.time(), hwnd=hwnd, rect=_hwnd_rect(hwnd)).save()
+
+    def check_panic(self) -> None:
+        if _pause_key_down() and not self.killed:
+            self.kill()
+
+    def _clear_stale(self) -> None:
+        self.office.cancel_all("refused: Interface restarted")
+
+    def _log_line(self, ts: float, kind: str, status: str, detail: str) -> None:
+        stamp = time.strftime("%H:%M:%S", time.localtime(ts))
+        self.log_view.appendPlainText(f"{stamp}  {status:<8} {kind:<12} {detail}")
+
+    def poll(self) -> None:
+        # Do not copy killed, paused, or approve_each back from control.json.
+        self.refresh_state()
+        entries, self.log_offset = state.read_log(self.log_offset)
+        for e in entries:
+            self._log_line(float(e.get("ts") or time.time()), str(e.get("kind")), str(e.get("status")), str(e.get("detail") or ""))
+        queue = [
+            item for item in self.office.pending()
+            if item.get("nonce") != self._hello_nonce
+        ]
+        if self.current and not any(r["id"] == self.current["id"] for r in queue):
+            self.current = None
+        if not self.current and queue:
+            self.current = queue[0]
+            if self.isMinimized() or not self.isVisible():
+                self.bring_up()
+            QApplication.alert(self, 0)
+        if self.current:
+            self.ask_panel.show()
+            self.ask_text.setText(str(self.current.get("summary") or self.current.get("kind")))
+            self.queue_lab.setText(f"{len(queue)} waiting")
+        else:
+            self.ask_panel.hide()
+        shot = state.load_last_shot()
+        path = str((shot or {}).get("path") or "")
+        if path and path != self._shot_path and os.path.isfile(path):
+            pm = QPixmap(path)
+            if not pm.isNull():
+                self.shot_lab.setPixmap(pm.scaled(self.shot_lab.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                self._shot_path = path
+        try:
+            from .bridge_client import pending as bridge_pending
+
+            open_reqs = bridge_pending()
+        except Exception:
+            open_reqs = []
+        if open_reqs:
+            kinds = ", ".join(sorted({str(r.get("kind")) for r in open_reqs}))
+            self.bridge_lab.setText(f"bridge: {len(open_reqs)} request(s) waiting for Grok Bot ({kinds})")
+        else:
+            self.bridge_lab.setText("bridge: idle")
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
+        self._epoch += 1
+        for t in (self.beat_timer, self.poll_timer, self.panic_timer):
+            t.stop()
+        self.office.cancel_all("refused: Interface closed")
+        if self._pipe is not None:
+            self._pipe.stop()
+        state.clear_heartbeat()
+        state.log_event("interface", "closed", "window closed; access is off")
+        if self.tray:
+            self.tray.hide()
+        super().closeEvent(event)
+        QApplication.quit()
+
+
+# Handles kept alive so the named mutexes stay held until this process exits.
+_INSTANCE_HANDLES: list = []
+
+
+def claim_single_instance() -> bool:
+    """True when this process may open the window.
+
+    On Windows, an Interface that is already open returns False and tells the user.
+    Other platforms have no single-instance mutex.
+    """
+    if not sys.platform.startswith("win"):
+        return True
+    import ctypes
+
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+    status, handles = acquire_single_instance(windows_mutex)
+    if status != "ok":
+        if status == "running":
+            text = "Interface is already open."
+        else:
+            text = "Interface could not take its single-instance lock and will not start."
+        ctypes.windll.user32.MessageBoxW(None, text, APP_TITLE, 0x40)
+        return False
+    _INSTANCE_HANDLES.extend(handles)
+    return True
+
+
+def main() -> int:
+    if not claim_single_instance():
+        return 0
+    try:
+        state.home()
+    except state.StateError as exc:
+        if sys.platform.startswith("win"):
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, str(exc), APP_TITLE, 0x10)
+        return 1
+    app = QApplication(sys.argv)
+    app.setStyleSheet(STYLE)
+    app.setFont(QFont("Segoe UI", 10))
+    icon = load_app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+    win = InterfaceWindow()
+    win.show()
+    return app.exec()

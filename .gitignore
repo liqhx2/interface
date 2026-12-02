@@ -1,0 +1,49 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build output
+build/
+dist/
+*.spec.bak
+*.manifest.bak
+
+# Secrets and local state: never commit these
+.env
+.env.*
+!.env.example
+auth.json
+secrets.py
+secrets.json
+credentials.json
+*.dpapi
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+.grok/
+
+# Interface runtime data (normally under %LOCALAPPDATA%\Interface)
+shots/
+bridge/
+log.jsonl
+control.json
+gui.json
+last_shot.json
+.smoke_ws/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
