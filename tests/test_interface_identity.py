@@ -429,6 +429,7 @@ def test_interface_home_parent_junction_is_refused(tmp_path, monkeypatch):
     assert not (outside / "Interface").exists()
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="checks POSIX mode bits; Windows keeps the folder private with an ACL")
 def test_data_folder_is_private_to_the_user(tmp_path, monkeypatch):
     import stat
 

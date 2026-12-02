@@ -278,7 +278,24 @@ def test_cli_click_needs_a_screenshot_first(capsys):
     assert code == 1 and "no screenshot yet" in out["error"]
 
 
-def test_cli_refuses_click_on_interface_window(capsys):
+def _rect_hit_test(monkeypatch):
+    """Hit-test by the heartbeat rectangle, as if Interface were the window on top.
+
+    The real test uses WindowFromPoint, which has no Interface window to find
+    in a test run, so these CLI tests stand in for it on every platform.
+    """
+    from iface import actions
+
+    def hits(x, y, beat):
+        rect = beat.rect
+        return bool(rect) and rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+
+    monkeypatch.setattr(actions, "_hits_interface", hits)
+    monkeypatch.setattr(actions, "_hits_credential", lambda *a, **k: False)
+
+
+def test_cli_refuses_click_on_interface_window(capsys, monkeypatch):
+    _rect_hit_test(monkeypatch)
     window_open(rect=(0, 0, 500, 500))
     code, out = run_cli(["click", "10", "10", "--screen"], capsys)
     assert code == 2 and "Interface window" in out["error"]
@@ -413,8 +430,10 @@ def test_cli_click_and_drag_with_space(no_real_input, capsys, monkeypatch):
     assert code == 0 and actions.points_of("scroll", no_real_input[-1][1], state.load_last_shot()) == [(1280, 720)]
 
 
-def test_cli_space_self_guard_uses_mapped_point(capsys):
+def test_cli_space_self_guard_uses_mapped_point(capsys, monkeypatch):
     from iface import state
+
+    _rect_hit_test(monkeypatch)
 
     window_open(rect=(1200, 650, 1400, 800))  # Interface sits where viewer (512,288) maps to
     state.save_last_shot(dict(SHOT_720, path="x.png"))
