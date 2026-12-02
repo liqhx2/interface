@@ -234,13 +234,157 @@ def points_of(kind: str, a: dict, shot: dict | None) -> list[tuple[int, int]]:
     return pts
 
 
+def _is_interface_hwnd(hwnd: int, beat: state.Heartbeat) -> bool:
+    """True when hwnd is Interface, a root it owns, or any window in its process."""
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    if beat.hwnd and hwnd == int(beat.hwnd):
+        return True
+    from . import hands as H
+
+    root = int(H.root_hwnd(hwnd) or 0) or hwnd
+    iface = int(H.root_hwnd(int(beat.hwnd)) or 0) if beat.hwnd else 0
+    if iface and (root == iface or hwnd == iface):
+        return True
+    if beat.hwnd and root == int(beat.hwnd):
+        return True
+    if beat.pid and int(H.window_process_id(root) or H.window_process_id(hwnd) or 0) == int(beat.pid):
+        return True
+    return False
+
+
+def _hwnd_is_credential(hwnd: int) -> bool:
+    from . import hands as H
+
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    if H.is_credential_ui(hwnd):
+        return True
+    root = int(H.root_hwnd(hwnd) or 0)
+    return bool(root and root != hwnd and H.is_credential_ui(root))
+
+
+def _hits_interface(x: int, y: int, beat: state.Heartbeat) -> bool:
+    """True when the window under (x, y) is Interface, or the hit-test fails.
+
+    Uses WindowFromPoint and GetAncestor(GA_ROOT). Refuses if that root is
+    Interface's HWND or belongs to Interface's process. Any exception or a
+    missing hit fails closed (True).
+    """
+    try:
+        from . import hands as H
+
+        root = int(H.window_root_at_point(int(x), int(y)) or 0)
+        if not root:
+            return True
+        return _is_interface_hwnd(root, beat)
+    except Exception:
+        return True
+
+
+def _hits_credential(x: int, y: int) -> bool:
+    """True when the window under (x, y) is a Hello / credential prompt.
+
+    Raises InspectError when the window cannot be inspected (N4).
+    """
+    from . import hands as H
+
+    try:
+        root = int(H.window_root_at_point(int(x), int(y)) or 0)
+        if not root:
+            raise H.InspectError("no window at point")
+        return _hwnd_is_credential(root)
+    except H.InspectError:
+        raise
+    except Exception as exc:
+        raise H.InspectError(str(exc) or "could not inspect the window") from exc
+
+
+def _point_blocked(x: int, y: int, beat: state.Heartbeat) -> str | None:
+    from . import hands as H
+
+    if _hits_interface(x, y, beat):
+        return "refused: that point is on the Interface window"
+    try:
+        if _hits_credential(x, y):
+            return "refused: that point is on the Windows Hello prompt"
+    except H.InspectError:
+        return "refused: could not inspect the window"
+    return None
+
+
+def _focus_blocked(kind: str, foreground: int, beat: state.Heartbeat) -> str | None:
+    if kind not in ("type", "paste", "key", "scroll"):
+        return None
+    hwnd = int(foreground or 0)
+    if not hwnd:
+        time.sleep(0.05)
+        hwnd = int(foreground_hwnd() or 0)
+    if not hwnd:
+        return "refused: no foreground window"
+    from . import hands as H
+
+    try:
+        if _is_interface_hwnd(hwnd, beat):
+            return "refused: the Interface window has keyboard focus"
+        if _hwnd_is_credential(hwnd):
+            return "refused: the Windows Hello prompt has keyboard focus"
+        return None
+    except H.InspectError:
+        return "refused: could not inspect the window"
+    except Exception:
+        return "refused: could not inspect the window"
+
+
+def _cursor_point() -> tuple[int, int]:
+    from . import hands as H
+
+    return H.cursor_pos()
+
+
+def _recheck_point(x: int, y: int) -> None:
+    """Hit-test again immediately before a button-down or a drag release."""
+    try:
+        beat = state.Heartbeat.load()
+        reason = _point_blocked(int(x), int(y), beat)
+    except ActionError:
+        raise
+    except Exception:
+        reason = "refused: that point is on the Interface window"
+    if reason:
+        raise ActionError(reason)
+
+
+def _recheck_focus(kind: str) -> None:
+    """Re-run the keyboard guard before each character, chord, or paste."""
+    try:
+        beat = state.Heartbeat.load()
+        reason = _focus_blocked(kind, foreground_hwnd(), beat)
+    except ActionError:
+        raise
+    except Exception:
+        reason = "refused: no foreground window"
+    if reason:
+        raise ActionError(reason)
+
+
 def guard_self(kind: str, points: list[tuple[int, int]], beat: state.Heartbeat, foreground: int) -> None:
-    """The assistant may never operate the Interface window itself (no self re-arm or self-approve)."""
-    for x, y in points:
-        if beat.contains(x, y):
-            raise ActionError("refused: that point is on the Interface window")
-    if kind in ("type", "paste", "key", "scroll") and beat.hwnd and foreground == beat.hwnd:
-        raise ActionError("refused: the Interface window has keyboard focus")
+    """The assistant may never operate the Interface window or a Hello prompt."""
+    pts = list(points)
+    if kind == "scroll" and not pts:
+        try:
+            pts = [_cursor_point()]
+        except Exception as exc:
+            raise ActionError("refused: that point is on the Interface window") from exc
+    for x, y in pts:
+        reason = _point_blocked(x, y, beat)
+        if reason:
+            raise ActionError(reason)
+    reason = _focus_blocked(kind, foreground, beat)
+    if reason:
+        raise ActionError(reason)
 
 
 def shot_meta(shot: Any, *, path: str, window: str, max_width: int | None = None, scale: float | None = None) -> dict:
@@ -281,11 +425,9 @@ def set_dpi_aware() -> None:
 
 
 def foreground_hwnd() -> int:
-    if sys.platform != "win32":
-        return 0
-    from .hands import foreground_hwnd as fg
-
     try:
+        from .hands import foreground_hwnd as fg
+
         return int(fg() or 0)
     except Exception:
         return 0
@@ -347,8 +489,11 @@ def run(
 
     if kind == "focus":
         hwnd, title = _find_window(a["title"])
-        H.focus_window(hwnd)
-        time.sleep(0.2)
+        try:
+            H.focus_window(hwnd)
+        except H.FocusError as exc:
+            actual = exc.foreground or H.foreground_title()
+            raise ActionError(f"could not focus {title!r}; foreground is {actual!r}") from exc
         return {"focused": title, "hwnd": hwnd, "foreground": H.foreground_title()}
 
     shot = state.load_last_shot()
@@ -361,7 +506,7 @@ def run(
             sx, sy = pts[0]
             H._set_cursor(sx, sy)
             time.sleep(0.04)
-            H._click_button(a["button"], a["clicks"])
+            H._click_button(a["button"], a["clicks"], before_down=lambda: _recheck_point(sx, sy))
             return {"done": summarize(kind, a), "screen": [sx, sy]}
         if kind == "move":
             H._set_cursor(*pts[0])
@@ -370,12 +515,17 @@ def run(
             if pts:
                 H._set_cursor(*pts[0])
                 time.sleep(0.03)
+                _recheck_point(*pts[0])
+            else:
+                _recheck_point(*H.cursor_pos())
             H._mouse_event(H._WHEEL, a["dy"] * 120)
             return {"done": summarize(kind, a)}
         (sx, sy), (sx2, sy2) = pts
         H._set_cursor(sx, sy)
         time.sleep(0.04)
+        _recheck_point(sx, sy)
         H._mouse_event(H._LEFTDOWN)
+        released = False
         try:
             steps = max(8, int(((sx2 - sx) ** 2 + (sy2 - sy) ** 2) ** 0.5 / 12))
             for i in range(1, steps + 1):
@@ -384,14 +534,24 @@ def run(
                 t = i / steps
                 H._set_cursor(int(sx + (sx2 - sx) * t), int(sy + (sy2 - sy) * t))
                 time.sleep(0.01)
+            _recheck_point(sx2, sy2)
+        except ActionError:
+            # Do not drop on the blocked point: go back to the start, then release.
+            try:
+                H._set_cursor(sx, sy)
+            finally:
+                H._mouse_event(H._LEFTUP)
+                released = True
+            raise
         finally:
-            H._mouse_event(H._LEFTUP)
+            if not released:
+                H._mouse_event(H._LEFTUP)
         return {"done": summarize(kind, a), "screen": [[sx, sy], [sx2, sy2]]}
 
     if kind == "type":
-        return {"done": H._type_text(a["text"], should_cancel)}
+        return {"done": H._type_text(a["text"], should_cancel, before_key=lambda: _recheck_focus("type"))}
     if kind == "paste":
-        return {"done": H.paste_text(a["text"])}
+        return {"done": H.paste_text(a["text"], before_key=lambda: _recheck_focus("paste"))}
     if kind == "key":
-        return {"done": H._press_chord(a["keys"])}
+        return {"done": H._press_chord(a["keys"], before_key=lambda: _recheck_focus("key"))}
     raise ActionError(f"unknown action {kind!r}")

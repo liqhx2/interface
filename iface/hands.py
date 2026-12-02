@@ -145,7 +145,15 @@ _SRCCOPY = 0x00CC0020
 _HALFTONE = 4
 _SW_MINIMIZE = 6
 _SW_RESTORE = 9
+_SW_SHOW = 5
+_GA_ROOT = 2
 _VK_F12 = 0x7B
+_VK_UNASSIGNED = 0xE8  # unused VK; pulses the foreground lock without Alt/AltGr
+# Marker for every synthetic mouse and key event. The Interface window ignores
+# messages whose GetMessageExtraInfo() equals this, so a late click cannot arm it.
+INPUT_EXTRA = 0xEC4E0001
+_CREDENTIAL_CLASSES = frozenset({"credential dialog xaml host"})
+_CREDENTIAL_IMAGES = frozenset({"credentialuibroker.exe"})
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -2187,35 +2195,144 @@ def content_point(state: HandsContext, controls: list[Control]) -> tuple[int, in
     return client_center(state.lock_hwnd)
 
 
-def focus_window(hwnd: int) -> None:
+class FocusError(RuntimeError):
+    """The target window did not become the foreground window."""
+
+    def __init__(self, message: str, foreground: str = "") -> None:
+        super().__init__(message)
+        self.foreground = foreground
+
+
+def _current_thread_id() -> int:
+    return int(ctypes.windll.kernel32.GetCurrentThreadId())
+
+
+def root_hwnd(hwnd: int) -> int:
+    """Top-level ancestor (GA_ROOT), or hwnd itself if GetAncestor is empty."""
+    if not hwnd:
+        return 0
     user32 = _user32()
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsIconic.restype = wintypes.BOOL
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.restype = wintypes.BOOL
-    user32.BringWindowToTop.argtypes = [wintypes.HWND]
-    user32.BringWindowToTop.restype = wintypes.BOOL
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-    user32.AttachThreadInput.restype = wintypes.BOOL
+    _set_api(user32.GetAncestor, [wintypes.HWND, wintypes.UINT], wintypes.HWND)
+    root = int(user32.GetAncestor(int(hwnd), _GA_ROOT) or 0)
+    return root or int(hwnd)
+
+
+def window_process_id(hwnd: int) -> int:
+    if not hwnd:
+        return 0
+    user32 = _user32()
+    _set_api(user32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+    return int(pid.value or 0)
+
+
+def window_root_at_point(x: int, y: int) -> int:
+    """Root window under a physical screen point."""
+    user32 = _user32()
+    _set_api(user32.WindowFromPoint, [wintypes.POINT], wintypes.HWND)
+    hwnd = int(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
+    if not hwnd:
+        return 0
+    return root_hwnd(hwnd)
+
+
+def _set_api(func, argtypes, restype=None) -> None:
+    """Set ctypes prototypes when the object is a real WinDLL function."""
+    try:
+        func.argtypes = argtypes
+        if restype is not None:
+            func.restype = restype
+    except AttributeError:
+        pass
+
+
+def _bind_focus_api(user32) -> None:
+    _set_api(user32.IsIconic, [wintypes.HWND], wintypes.BOOL)
+    _set_api(user32.ShowWindow, [wintypes.HWND, ctypes.c_int], wintypes.BOOL)
+    _set_api(user32.SetForegroundWindow, [wintypes.HWND], wintypes.BOOL)
+    _set_api(user32.BringWindowToTop, [wintypes.HWND], wintypes.BOOL)
+    _set_api(user32.GetForegroundWindow, [], wintypes.HWND)
+    _set_api(user32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+    _set_api(user32.AttachThreadInput, [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL], wintypes.BOOL)
+    _set_api(user32.keybd_event, [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t])
+    _set_api(user32.GetAncestor, [wintypes.HWND, wintypes.UINT], wintypes.HWND)
+
+
+def _foreground_thread_id(user32) -> int:
+    fg = int(user32.GetForegroundWindow() or 0)
+    if not fg:
+        return 0
+    return int(user32.GetWindowThreadProcessId(fg, None) or 0)
+
+
+def _same_root(left: int, right: int) -> bool:
+    if not left or not right:
+        return False
+    return root_hwnd(left) == root_hwnd(right)
+
+
+def _keybd(user32, vk: int, flags: int = 0) -> None:
+    _set_api(user32.keybd_event, [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t])
+    user32.keybd_event(int(vk), 0, int(flags), INPUT_EXTRA)
+
+
+def _focus_once(user32, hwnd: int, this_thread: int) -> None:
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, _SW_RESTORE)
-        time.sleep(0.15)
-    user32.ShowWindow(hwnd, 5)
-    this_thread = ctypes.windll.kernel32.GetCurrentThreadId()
-    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+    fg_thread = _foreground_thread_id(user32)
     attached = False
-    if target_thread and target_thread != this_thread:
-        attached = bool(user32.AttachThreadInput(this_thread, target_thread, True))
+    if fg_thread and fg_thread != this_thread:
+        attached = bool(user32.AttachThreadInput(this_thread, fg_thread, True))
     try:
-        user32.SetForegroundWindow(hwnd)
-        user32.BringWindowToTop(hwnd)
+        # An unassigned VK down+up, both before SetForegroundWindow, refreshes
+        # the foreground lock without sending Alt (or AltGr) to either app.
+        down = False
+        try:
+            _keybd(user32, _VK_UNASSIGNED, 0)
+            down = True
+            _keybd(user32, _VK_UNASSIGNED, _KEYUP)
+            down = False
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+        finally:
+            if down:
+                try:
+                    _keybd(user32, _VK_UNASSIGNED, _KEYUP)
+                except Exception:
+                    pass
     finally:
         if attached:
-            user32.AttachThreadInput(this_thread, target_thread, False)
+            user32.AttachThreadInput(this_thread, fg_thread, False)
+
+
+def focus_window(hwnd: int) -> None:
+    """Bring hwnd to the foreground, or raise FocusError with the real title.
+
+    Attaches to the current foreground thread (not the target), restores a
+    minimized window, pulses unassigned VK 0xE8, then SetForegroundWindow +
+    BringWindowToTop. Success is GetForegroundWindow sharing GA_ROOT with hwnd.
+    """
+    if not int(hwnd or 0):
+        raise FocusError("could not focus the window; foreground is ''", foreground="")
+    user32 = _user32()
+    _bind_focus_api(user32)
+    this_thread = _current_thread_id()
+    for attempt in range(3):
+        try:
+            _focus_once(user32, int(hwnd), this_thread)
+        except FocusError:
+            raise
+        except Exception:
+            pass
+        fg = int(user32.GetForegroundWindow() or 0)
+        if _same_root(fg, int(hwnd)):
+            return
+        if attempt < 2:
+            time.sleep(0.05)
+    fg = int(user32.GetForegroundWindow() or 0)
+    title = _hwnd_title(root_hwnd(fg) if fg else 0) or _hwnd_title(fg)
+    raise FocusError(f"could not focus the window; foreground is {title!r}", foreground=title)
 
 
 _SHELL_CLASSES = {"progman", "workerw", "syslistview32", "shelldll_defview"}
@@ -2223,34 +2340,272 @@ _KEEP_UP = _SHELL_CLASSES | {"shell_traywnd", "shell_secondarytraywnd"}
 
 
 def window_class(hwnd: int) -> str:
-    if sys.platform != "win32" or not hwnd:
+    if not hwnd:
         return ""
     user32 = _user32()
-    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetClassNameW.restype = ctypes.c_int
+    _set_api(user32.GetClassNameW, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
     buf = ctypes.create_unicode_buffer(256)
-    if not user32.GetClassNameW(hwnd, buf, 256):
+    if not user32.GetClassNameW(int(hwnd), buf, 256):
         return ""
     return buf.value
 
 
-def foreground_hwnd() -> int:
-    if sys.platform != "win32":
-        return 0
+class InspectError(RuntimeError):
+    """A window's process or class could not be inspected."""
+
+
+def process_image_name(pid: int) -> str:
+    """Lowercase basename of the process image, for example 'notepad.exe'."""
+    if not int(pid or 0):
+        raise InspectError("no process id")
+    kernel32 = _kernel32()
+    _set_api(kernel32.OpenProcess, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE)
+    process = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        raise InspectError("OpenProcess failed")
+    try:
+        size = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        _set_api(
+            kernel32.QueryFullProcessImageNameW,
+            [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)],
+            wintypes.BOOL,
+        )
+        if not kernel32.QueryFullProcessImageNameW(process, 0, buf, ctypes.byref(size)):
+            raise InspectError("QueryFullProcessImageNameW failed")
+        name = buf.value.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if not name:
+            raise InspectError("empty process image")
+        return name
+    finally:
+        _set_api(kernel32.CloseHandle, [wintypes.HANDLE], wintypes.BOOL)
+        kernel32.CloseHandle(process)
+
+
+def is_credential_ui(hwnd: int) -> bool:
+    """True when hwnd is a Windows Hello / credential UI window.
+
+    Matches class "Credential Dialog Xaml Host" or process image
+    CredentialUIBroker.exe. Raises if the window cannot be inspected, so the
+    caller can fail closed.
+    """
+    if not int(hwnd or 0):
+        return False
+    cls = window_class(int(hwnd)).casefold()
+    if cls in _CREDENTIAL_CLASSES:
+        return True
+    pid = window_process_id(int(hwnd))
+    if not pid:
+        raise InspectError("no process id for hwnd")
+    return process_image_name(pid) in _CREDENTIAL_IMAGES
+
+
+def cursor_pos() -> tuple[int, int]:
     user32 = _user32()
-    user32.GetForegroundWindow.argtypes = []
-    user32.GetForegroundWindow.restype = wintypes.HWND
+    pt = wintypes.POINT()
+    _set_api(user32.GetCursorPos, [ctypes.POINTER(wintypes.POINT)], wintypes.BOOL)
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        raise RuntimeError("GetCursorPos failed")
+    return int(pt.x), int(pt.y)
+
+
+def message_extra_info() -> int:
+    user32 = _user32()
+    _set_api(user32.GetMessageExtraInfo, [], ctypes.c_size_t)
+    return int(user32.GetMessageExtraInfo() or 0)
+
+
+def is_injected_extra(extra: int) -> bool:
+    return int(extra or 0) == INPUT_EXTRA
+
+
+# WM_POINTERDEVICECHANGE .. WM_POINTERROUTEDTO, including touch and NC pointer.
+_WM_POINTER_FIRST = 0x0238
+_WM_POINTER_LAST = 0x0251
+
+
+def is_pointer_message(message: int) -> bool:
+    return _WM_POINTER_FIRST <= int(message or 0) <= _WM_POINTER_LAST
+
+
+def is_input_message(message: int) -> bool:
+    """True for key, mouse, non-client mouse, pointer, and touch Windows messages."""
+    msg = int(message or 0)
+    if 0x0100 <= msg <= 0x0109:  # WM_KEYFIRST..WM_KEYLAST
+        return True
+    if 0x00A0 <= msg <= 0x00AD:  # WM_NCMOUSEMOVE..WM_NCXBUTTONDBLCLK
+        return True
+    if 0x0200 <= msg <= 0x020E:  # WM_MOUSEFIRST..WM_MOUSELAST
+        return True
+    if is_pointer_message(msg):
+        return True
+    return False
+
+
+def should_ignore_injected(message: int, extra: int) -> bool:
+    """The Interface GUI drops tagged synthetic input delivered to it."""
+    return is_injected_extra(extra) and is_input_message(message)
+
+
+def pointer_id_from_wparam(wparam: int) -> int:
+    """GET_POINTERID_WPARAM: the low word of a pointer message's wParam."""
+    return int(wparam or 0) & 0xFFFF
+
+
+class POINTER_INFO(ctypes.Structure):
+    """Official POINTER_INFO layout (no published dwExtraInfo field)."""
+
+    _fields_ = [
+        ("pointerType", wintypes.DWORD),
+        ("pointerId", wintypes.UINT),
+        ("frameId", wintypes.UINT),
+        ("pointerFlags", wintypes.DWORD),
+        ("sourceDevice", wintypes.HANDLE),
+        ("hwndTarget", wintypes.HWND),
+        ("ptPixelLocation", wintypes.POINT),
+        ("ptHimetricLocation", wintypes.POINT),
+        ("ptPixelLocationRaw", wintypes.POINT),
+        ("ptHimetricLocationRaw", wintypes.POINT),
+        ("dwTime", wintypes.DWORD),
+        ("historyCount", wintypes.UINT),
+        ("InputData", wintypes.INT),
+        ("dwKeyStates", wintypes.DWORD),
+        ("PerformanceCount", ctypes.c_uint64),
+        ("ButtonChangeType", wintypes.INT),
+    ]
+
+
+def get_pointer_info(pointer_id: int) -> POINTER_INFO:
+    """Bind GetPointerInfo to the current pointer message, or raise."""
+    user32 = _user32()
+    info = POINTER_INFO()
+    _set_api(
+        user32.GetPointerInfo,
+        [ctypes.c_uint32, ctypes.POINTER(POINTER_INFO)],
+        wintypes.BOOL,
+    )
+    if not user32.GetPointerInfo(int(pointer_id), ctypes.byref(info)):
+        raise RuntimeError("GetPointerInfo failed")
+    return info
+
+
+def pointer_extra_info(pointer_id: int) -> int:
+    """Tag for a pointer message.
+
+    Published POINTER_INFO has no dwExtraInfo. After GetPointerInfo binds this
+    message, the tag is read from GetMessageExtraInfo. Confirm on the PC that
+    tagged pointer/touch is ignored and real touch still works.
+    """
+    get_pointer_info(pointer_id)
+    return message_extra_info()
+
+
+def injected_extra_for_message(message: int, wparam: int = 0) -> int:
+    """Extra info for the current native message, used by the GUI filter."""
+    if is_pointer_message(message):
+        try:
+            return pointer_extra_info(pointer_id_from_wparam(wparam))
+        except Exception:
+            return 0
+    return message_extra_info()
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", wintypes.UINT),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t if hasattr(ctypes, "c_ssize_t") else ctypes.c_size_t),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+    ]
+
+
+def unpack_message_pos(packed: int) -> tuple[int, int]:
+    """GET_X_LPARAM / GET_Y_LPARAM: signed 16-bit words from GetMessagePos()."""
+    value = int(packed or 0)
+    x = ctypes.c_int16(value & 0xFFFF).value
+    y = ctypes.c_int16((value >> 16) & 0xFFFF).value
+    return int(x), int(y)
+
+
+_MSG_TIME_MASK = 0xFFFFFFFF
+
+
+def message_time() -> int:
+    """GetMessageTime as an unsigned 32-bit tick, matching MSG.time (DWORD)."""
+    user32 = _user32()
+    _set_api(user32.GetMessageTime, [], wintypes.DWORD)
+    return int(user32.GetMessageTime()) & _MSG_TIME_MASK
+
+
+def message_pos() -> tuple[int, int]:
+    user32 = _user32()
+    _set_api(user32.GetMessagePos, [], wintypes.DWORD)
+    return unpack_message_pos(int(user32.GetMessagePos() or 0))
+
+
+def is_current_retrieved_message(
+    msg_time: int,
+    msg_pt: tuple[int, int],
+    last_time: int,
+    last_pt: tuple[int, int],
+) -> bool:
+    """True when MSG is the thread's last GetMessage/PeekMessage result."""
+    try:
+        # MSG.time is DWORD; GetMessageTime is a LONG. Compare as unsigned
+        # 32-bit so the values still match after 2**31 ms (~24.8 days) of uptime.
+        return (int(msg_time) & _MSG_TIME_MASK) == (int(last_time) & _MSG_TIME_MASK) and (
+            int(msg_pt[0]),
+            int(msg_pt[1]),
+        ) == (int(last_pt[0]), int(last_pt[1]))
+    except Exception:
+        return False
+
+
+def native_message_record(message) -> tuple[int, int, int, tuple[int, int]]:
+    """Read MSG.message, wParam, time, and pt from a native event pointer."""
+    addr = int(message or 0)
+    if not addr:
+        return 0, 0, 0, (0, 0)
+    msg = ctypes.cast(addr, ctypes.POINTER(_MSG)).contents
+    return (
+        int(msg.message),
+        int(msg.wParam or 0),
+        int(msg.time),
+        (int(msg.pt.x), int(msg.pt.y)),
+    )
+
+
+def native_message_fields(message) -> tuple[int, int]:
+    """Read MSG.message and MSG.wParam from a native event pointer."""
+    mid, wparam, _time, _pt = native_message_record(message)
+    return mid, wparam
+
+
+def native_message_id(message) -> int:
+    """Read MSG.message from a native event pointer."""
+    return native_message_record(message)[0]
+
+
+def foreground_hwnd() -> int:
+    try:
+        user32 = _user32()
+    except Exception:
+        return 0
+    _set_api(user32.GetForegroundWindow, [], wintypes.HWND)
     return int(user32.GetForegroundWindow() or 0)
 
 
 def _hwnd_title(hwnd: int) -> str:
-    if sys.platform != "win32" or not hwnd:
+    if not hwnd:
         return ""
-    user32 = _user32()
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
+    try:
+        user32 = _user32()
+    except Exception:
+        return ""
+    _set_api(user32.GetWindowTextLengthW, [wintypes.HWND], ctypes.c_int)
+    _set_api(user32.GetWindowTextW, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
     length = int(user32.GetWindowTextLengthW(hwnd) or 0)
     if length <= 0:
         return ""
@@ -2778,7 +3133,7 @@ def clipboard_set_text(text: str) -> None:
     clipboard_restore([(_CF_UNICODETEXT, data)])
 
 
-def paste_text(text: str) -> str:
+def paste_text(text: str, *, before_key: Callable[[], None] | None = None) -> str:
     """Put text on the clipboard, send ctrl+v, then restore the previous clipboard."""
     if len(text) > TYPE_CAP:
         text = text[:TYPE_CAP]
@@ -2786,6 +3141,8 @@ def paste_text(text: str) -> str:
     try:
         clipboard_set_text(text)
         time.sleep(0.05)
+        if before_key is not None:
+            before_key()
         _press_chord("ctrl+v")
         time.sleep(0.3)
     finally:
@@ -2836,6 +3193,12 @@ def _user32():
     if sys.platform != "win32":
         raise RuntimeError("hands_on controls the Windows desktop only")
     return ctypes.windll.user32
+
+
+def _kernel32():
+    if sys.platform != "win32":
+        raise RuntimeError("hands_on controls the Windows desktop only")
+    return ctypes.windll.kernel32
 
 
 def virtual_screen() -> tuple[int, int, int, int]:
@@ -3106,21 +3469,27 @@ def stamp_end_button(
 
 def _set_cursor(x: int, y: int) -> None:
     user32 = _user32()
-    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-    user32.SetCursorPos.restype = wintypes.BOOL
+    _set_api(user32.SetCursorPos, [ctypes.c_int, ctypes.c_int], wintypes.BOOL)
     if not user32.SetCursorPos(int(x), int(y)):
         raise RuntimeError(f"SetCursorPos failed at {x},{y}")
 
 
-def _mouse_event(flags: int, data: int = 0) -> None:
+def _mouse_event(flags: int, data: int = 0, *, _extra_for_tests: int = INPUT_EXTRA) -> None:
     user32 = _user32()
-    user32.mouse_event.argtypes = [
-        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t,
-    ]
-    user32.mouse_event(flags, 0, 0, ctypes.c_uint32(data & 0xFFFFFFFF).value, 0)
+    _set_api(
+        user32.mouse_event,
+        [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t],
+    )
+    user32.mouse_event(flags, 0, 0, ctypes.c_uint32(data & 0xFFFFFFFF).value, int(_extra_for_tests))
 
 
-def _click_button(button: str, times: int) -> None:
+def _click_button(
+    button: str,
+    times: int,
+    before_down: Callable[[], None] | None = None,
+    *,
+    _extra_for_tests: int = INPUT_EXTRA,
+) -> None:
     button = (button or "left").lower()
     if button == "right":
         down, up = _RIGHTDOWN, _RIGHTUP
@@ -3129,9 +3498,11 @@ def _click_button(button: str, times: int) -> None:
     else:
         down, up = _LEFTDOWN, _LEFTUP
     for i in range(max(1, times)):
-        _mouse_event(down)
+        if before_down is not None:
+            before_down()
+        _mouse_event(down, _extra_for_tests=_extra_for_tests)
         time.sleep(0.02)
-        _mouse_event(up)
+        _mouse_event(up, _extra_for_tests=_extra_for_tests)
         if i + 1 < times:
             time.sleep(0.05)
 
@@ -3147,10 +3518,9 @@ def _point(action: dict, shot: Shot, key_x: str = "x", key_y: str = "y") -> tupl
 
 def _tap_vk(vk: int) -> None:
     user32 = _user32()
-    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
-    user32.keybd_event(vk, 0, 0, 0)
+    _keybd(user32, vk, 0)
     time.sleep(0.01)
-    user32.keybd_event(vk, 0, _KEYUP, 0)
+    _keybd(user32, vk, _KEYUP)
 
 
 def _vk_of(token: str) -> tuple[int, bool]:
@@ -3169,21 +3539,25 @@ def _vk_of(token: str) -> tuple[int, bool]:
 
 def _send_unicode(code: int) -> None:
     user32 = _user32()
-    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
-    user32.SendInput.restype = wintypes.UINT
+    _set_api(user32.SendInput, [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int], wintypes.UINT)
     down = INPUT()
     down.type = 1
-    down.union.ki = _KEYBDINPUT(0, code, _UNICODE, 0, 0)
+    down.union.ki = _KEYBDINPUT(0, code, _UNICODE, 0, INPUT_EXTRA)
     up = INPUT()
     up.type = 1
-    up.union.ki = _KEYBDINPUT(0, code, _UNICODE | _KEYUP, 0, 0)
+    up.union.ki = _KEYBDINPUT(0, code, _UNICODE | _KEYUP, 0, INPUT_EXTRA)
     sent = user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
     sent += user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
     if sent < 2:
         raise RuntimeError("SendInput failed while typing")
 
 
-def _type_text(text: str, should_cancel: Callable[[], bool] | None) -> str:
+def _type_text(
+    text: str,
+    should_cancel: Callable[[], bool] | None,
+    *,
+    before_key: Callable[[], None] | None = None,
+) -> str:
     if len(text) > TYPE_CAP:
         text = text[:TYPE_CAP]
     count = 0
@@ -3194,6 +3568,8 @@ def _type_text(text: str, should_cancel: Callable[[], bool] | None) -> str:
             return f"type aborted (F12) after {count} characters"
         if ch == "\r":
             continue
+        if before_key is not None:
+            before_key()
         if ch == "\n":
             _tap_vk(0x0D)
         elif ch == "\t":
@@ -3210,7 +3586,9 @@ def _type_text(text: str, should_cancel: Callable[[], bool] | None) -> str:
     return note
 
 
-def _press_chord(spec: str) -> str:
+def _press_chord(spec: str, *, before_key: Callable[[], None] | None = None) -> str:
+    if before_key is not None:
+        before_key()
     tokens = parse_keys(spec)
     downs: list[int] = []
     try:
@@ -3224,14 +3602,12 @@ def _press_chord(spec: str) -> str:
     finally:
         user32 = _user32()
         for vk in reversed(downs):
-            user32.keybd_event(vk, 0, _KEYUP, 0)
+            _keybd(user32, vk, _KEYUP)
     return "key " + "+".join(tokens)
 
 
 def _tap_hold(vk: int, downs: list[int]) -> None:
-    user32 = _user32()
-    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
-    user32.keybd_event(vk, 0, 0, 0)
+    _keybd(_user32(), vk, 0)
     downs.append(vk)
 
 

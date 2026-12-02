@@ -28,6 +28,7 @@ def home(tmp_path, monkeypatch):
 
 
 REAL_RUN = None
+_FOCUS_BLOCKED = None
 
 
 _office_box: dict = {}
@@ -66,7 +67,13 @@ def no_real_input(monkeypatch):
         return {"done": f"fake {kind}"}
 
     monkeypatch.setattr(actions, "run", fake_run)
-    monkeypatch.setattr(actions, "foreground_hwnd", lambda: 0)
+    # Production refuses a missing foreground after a short retry (N5). CLI
+    # tests stub the keyboard guard so they can run without a mocked user32.
+    global _FOCUS_BLOCKED
+    if _FOCUS_BLOCKED is None:
+        _FOCUS_BLOCKED = actions._focus_blocked
+    monkeypatch.setattr(actions, "foreground_hwnd", lambda: 8)
+    monkeypatch.setattr(actions, "_focus_blocked", lambda *a, **k: None)
     return ran
 
 
@@ -159,11 +166,19 @@ def test_image_point_outside_shot_or_no_shot():
         to_screen(1, 1, screen=False, shot=None)
 
 
-def test_self_guard_blocks_clicks_on_interface_and_keys_when_focused():
+def test_self_guard_blocks_clicks_on_interface_and_keys_when_focused(monkeypatch):
+    from iface import actions
     from iface.actions import ActionError, guard_self
     from iface.state import Heartbeat
 
+    if _FOCUS_BLOCKED is not None:
+        monkeypatch.setattr(actions, "_focus_blocked", _FOCUS_BLOCKED)
     beat = Heartbeat(pid=1, ts=time.time(), hwnd=99, rect=(100, 100, 600, 700))
+    # Click refusal is decided by the window under the point, not the rect.
+    monkeypatch.setattr(actions, "_hits_interface", lambda x, y, _beat: (x, y) == (300, 300))
+    monkeypatch.setattr(actions, "_hits_credential", lambda *a, **k: False)
+    monkeypatch.setattr(actions, "_is_interface_hwnd", lambda hwnd, beat: int(hwnd or 0) == int(beat.hwnd or 0))
+    monkeypatch.setattr(actions, "_hwnd_is_credential", lambda hwnd: False)
     with pytest.raises(ActionError, match="on the Interface window"):
         guard_self("click", [(300, 300)], beat, foreground=1)
     with pytest.raises(ActionError, match="keyboard focus"):
@@ -284,8 +299,11 @@ def test_real_run_needs_windows():
         REAL_RUN("key", {"keys": "enter"}, should_cancel=lambda: False)
 
 
-def test_click_maps_through_last_screenshot(no_real_input, capsys):
-    from iface import state
+def test_click_maps_through_last_screenshot(no_real_input, capsys, monkeypatch):
+    from iface import actions, state
+
+    monkeypatch.setattr(actions, "_hits_interface", lambda *a, **k: False)
+    monkeypatch.setattr(actions, "_hits_credential", lambda *a, **k: False)
 
     window_open(rect=(5000, 5000, 5100, 5100))
     state.save_last_shot(dict(SHOT, path="x.png"))
@@ -373,8 +391,11 @@ def test_space_and_screen_are_exclusive(capsys):
     assert main(["click", "1", "1", "--screen", "--space", "10x10"]) == 2  # argparse usage error
 
 
-def test_cli_click_and_drag_with_space(no_real_input, capsys):
+def test_cli_click_and_drag_with_space(no_real_input, capsys, monkeypatch):
     from iface import actions, state
+
+    monkeypatch.setattr(actions, "_hits_interface", lambda *a, **k: False)
+    monkeypatch.setattr(actions, "_hits_credential", lambda *a, **k: False)
 
     window_open(rect=(5000, 5000, 5100, 5100))
     state.save_last_shot(dict(SHOT_720, path="x.png"))

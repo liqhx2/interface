@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -92,6 +92,122 @@ def _pause_key_down() -> bool:
 def _no_focus(w):
     w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     return w
+
+
+def _event_type_bytes(event_type) -> bytes:
+    try:
+        if isinstance(event_type, bytes):
+            return event_type
+        if isinstance(event_type, str):
+            return event_type.encode("ascii", "replace")
+        return bytes(event_type)
+    except Exception:
+        return b""
+
+
+def is_windows_msg_type(event_type) -> bool:
+    raw = _event_type_bytes(event_type)
+    return raw in (b"windows_generic_MSG", b"windows_dispatcher_MSG")
+
+
+def is_windows_dispatcher_msg(event_type) -> bool:
+    return _event_type_bytes(event_type) == b"windows_dispatcher_MSG"
+
+
+def is_windows_input_event_type(event_type) -> bool:
+    """Qt delivers mouse and key messages as windows_generic_MSG.
+
+    qeventdispatcher_win.cpp (6.5 through dev) PeekMessage-loops with
+    filterNativeEvent("windows_generic_MSG", &msg) before Translate/Dispatch.
+    windows_dispatcher_MSG is only used in qt_internal_proc, the hidden
+    timer/posted-event window, which never sees mouse or keyboard input.
+    """
+    raw = _event_type_bytes(event_type)
+    return raw in (b"windows_generic_MSG", b"windows_dispatcher_MSG")
+
+
+def should_eat_native_input(
+    event_type,
+    message: int,
+    extra: int,
+    *,
+    bound: bool = False,
+) -> bool:
+    """Drop tagged synthetic input when the MSG is the thread's last retrieved message."""
+    if not is_windows_input_event_type(event_type) or not bound:
+        return False
+    from . import hands as H
+
+    return H.should_ignore_injected(int(message or 0), int(extra or 0))
+
+
+# mid -> (last_log_monotonic, suppressed_since_last). Touched only on the GUI thread.
+_EATEN_LOG: dict[int, tuple[float, int]] = {}
+_EATEN_LOG_INTERVAL = 1.0
+
+
+def _reset_eaten_log() -> None:
+    _EATEN_LOG.clear()
+
+
+def _log_eaten_input(message_id: int) -> None:
+    """Log at most once per second per message id; include a suppressed count on the next line."""
+    try:
+        mid = int(message_id) & 0xFFFF
+        now = time.monotonic()
+        last, suppressed = _EATEN_LOG.get(mid, (0.0, 0))
+        if last and (now - last) < _EATEN_LOG_INTERVAL:
+            _EATEN_LOG[mid] = (last, suppressed + 1)
+            return
+        from . import state
+
+        detail = f"ignored tagged injected input (0x{mid:04x})"
+        if suppressed:
+            detail += f" ×{suppressed}"
+        state.log_event("interface", "info", detail)
+        _EATEN_LOG[mid] = (now, 0)
+    except Exception:
+        pass
+
+
+class _InjectedInputFilter(QAbstractNativeEventFilter):
+    """Ignore interface-cli input that lands on this window (title bar included).
+
+    Every path must return a (bool, int) tuple; a bare False is an invalid
+    result for the Qt binding. Mouse and key messages arrive as windows_generic_MSG.
+    The filter eats a tagged message only when msg.time/pt match GetMessageTime
+    and GetMessagePos, so a stale GetMessageExtraInfo cannot eat a real click.
+    """
+
+    def nativeEventFilter(self, eventType, message):
+        try:
+            if not is_windows_input_event_type(eventType):
+                return False, 0
+            from . import hands as H
+
+            mid, wparam, msg_time, msg_pt = H.native_message_record(message)
+            if not H.is_current_retrieved_message(msg_time, msg_pt, H.message_time(), H.message_pos()):
+                return False, 0
+            extra = H.injected_extra_for_message(mid, wparam)
+            if H.should_ignore_injected(mid, extra):
+                _log_eaten_input(mid)
+                return True, 0
+        except Exception:
+            return False, 0
+        return False, 0
+
+
+_INJECTED_FILTER = None
+
+
+def install_injected_input_filter(app) -> None:
+    """Install once on the QApplication. Kept alive in _INJECTED_FILTER."""
+    global _INJECTED_FILTER
+    if not sys.platform.startswith("win") or app is None or _INJECTED_FILTER is not None:
+        return
+    filt = _InjectedInputFilter()
+    app.installNativeEventFilter(filt)
+    _INJECTED_FILTER = filt
 
 
 class _HelloSignal(QObject):
@@ -696,6 +812,7 @@ def main() -> int:
     icon = load_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
+    install_injected_input_filter(app)
     win = InterfaceWindow()
     win.show()
     return app.exec()

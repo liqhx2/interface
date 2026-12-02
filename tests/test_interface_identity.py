@@ -584,8 +584,11 @@ def test_forged_files_cannot_approve(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("INTERFACE_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("INTERFACE_HOME", raising=False)
     monkeypatch.setenv("INTERFACE_HOME", str(tmp_path / "home"))
-    from iface import state
+    from iface import actions, state
     from iface.cli import main
+
+    # This test is about forged approval files, not the keyboard guard.
+    monkeypatch.setattr(actions, "_focus_blocked", lambda *a, **k: None)
 
     home = state.home()
     state.Heartbeat(pid=os.getpid(), ts=time.time(), hwnd=1, rect=None).save()

@@ -37,6 +37,7 @@ a = Analysis(
         "iface.bridge_client",
         "iface.approvals",
         "iface.hello",
+        "iface.prefs",
     ],
     hookspath=[],
     hooksconfig={},
