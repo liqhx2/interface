@@ -106,6 +106,15 @@ def test_cli_protocol_surface_is_unchanged():
         "commands": {
             "status": {"options": [], "positionals": [], "commands": {}},
             "log": {"options": [("-n",)], "positionals": [], "commands": {}},
+            "usage": {
+                "options": [],
+                "positionals": [],
+                "commands": {
+                    "set": {"options": [("--resets",), ("--label",)], "positionals": ["percent"], "commands": {}},
+                    "clear": {"options": [], "positionals": [], "commands": {}},
+                    "show": {"options": [], "positionals": [], "commands": {}},
+                },
+            },
             "screenshot": {
                 "options": [("--out",), ("--window",), ("--no-cursor",), ("--controls",), ("--max-width",), ("--scale",)],
                 "positionals": [],
@@ -618,7 +627,7 @@ def test_forged_files_cannot_approve(tmp_path, monkeypatch, capsys):
 def test_hello_is_not_required_for_clicks_or_typing():
     from iface.hello import HelloUnavailable, confirm_for_window, needs_hello
 
-    for kind in ("click", "key", "type", "move", "drag", "scroll", "focus", "screenshot", "status", "windows", "log"):
+    for kind in ("click", "key", "type", "move", "drag", "scroll", "focus", "screenshot", "status", "windows", "log", "usage"):
         assert needs_hello(kind) is False
     for kind in ("rearm", "approve_each", "paste", "bridge_reply"):
         assert needs_hello(kind) is True

@@ -44,6 +44,15 @@ def build_parser() -> argparse.ArgumentParser:
     lg = sub.add_parser("log", help="recent actions")
     lg.add_argument("-n", type=int, default=20)
 
+    u = sub.add_parser("usage", help="Grok Bot plan usage shown in the window")
+    us = u.add_subparsers(dest="usage_cmd", required=True)
+    stt = us.add_parser("set", help="push a usage snapshot (no approval)")
+    stt.add_argument("percent", help="used percent, 0 to 100")
+    stt.add_argument("--resets", default="", help="ISO 8601 time when the plan usage resets")
+    stt.add_argument("--label", default="", help="short label (default: Grok Bot usage)")
+    us.add_parser("clear", help="hide the usage bar")
+    us.add_parser("show", help="print the stored usage snapshot")
+
     sh = sub.add_parser("screenshot", help="capture the desktop or one window")
     sh.add_argument("--out", default="", help="PNG path (default: Interface\\shots)")
     sh.add_argument("--window", default="", help="capture only the window whose title contains this")
@@ -277,6 +286,27 @@ def cmd_action(ns: argparse.Namespace) -> int:
         return gated(kind, a, summary, ns.approve_timeout, work, screen=approved_points, out=out)
 
 
+def cmd_usage(ns: argparse.Namespace) -> int:
+    """Push, read, or clear the plan-usage snapshot. No approval, no window required."""
+    from . import usage as plan
+
+    try:
+        if ns.usage_cmd == "set":
+            rec = plan.build(ns.percent, resets=ns.resets, label=ns.label)
+            plan.save(rec)
+            view = plan.present(rec)
+            state.log_event("usage", "set", view.caption, {"percent": rec["percent"], "resets": rec.get("resets"), "label": rec["label"]})
+            return _emit({"ok": True, "usage": plan.public_record(rec)}, EXIT_OK)
+        if ns.usage_cmd == "clear":
+            plan.clear()
+            state.log_event("usage", "cleared", "usage cleared")
+            return _emit({"ok": True, "cleared": True}, EXIT_OK)
+        rec = plan.load()
+        return _emit({"ok": True, "usage": plan.public_record(rec) if rec else None}, EXIT_OK)
+    except plan.UsageError as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_REFUSED)
+
+
 def cmd_status(_ns) -> int:
     c, b = state.Control.load(), state.Heartbeat.load()
     return _emit(
@@ -349,6 +379,8 @@ def _main(argv: list[str] | None) -> int:
         return cmd_status(ns)
     if ns.cmd == "log":
         return _emit({"ok": True, "entries": state.tail_log(ns.n)}, EXIT_OK)
+    if ns.cmd == "usage":
+        return cmd_usage(ns)
     if ns.cmd == "bridge":
         return cmd_bridge(ns)
     return cmd_action(ns)

@@ -84,6 +84,10 @@ the window is closed, paused, or killed.
 > new screenshot after anything changes. The human approves every action in the
 > Interface window, so describe what you are about to do and wait; an approval
 > request expires after 90 seconds. Never try to approve your own actions.
+> If you can read the user's Grok Bot plan usage, push it with
+> `interface-cli usage set <percent> --resets <ISO8601>` (and optionally
+> `--label`) so the window can show it. `usage show` and `usage clear` also
+> need no approval.
 
 **3. The commands** (these are all of them):
 
@@ -91,6 +95,7 @@ the window is closed, paused, or killed.
 |---|---|
 | `status` | window, pause, kill and approve-each state (no approval needed) |
 | `log -n N` | the last N actions (no approval needed) |
+| `usage set P [--resets ISO] [--label T]`, `usage show`, `usage clear` | Grok Bot plan usage in the window (no approval needed) |
 | `screenshot [--out F] [--window T] [--controls] [--max-width N] [--scale F] [--no-cursor]` | save a PNG of the desktop or one window |
 | `windows` | list visible window titles |
 | `focus TITLE` | bring a window to the front |
@@ -123,7 +128,7 @@ The desktop primitives (screenshot, mouse, keyboard, window lookup) ship inside 
 
 - `Interface.exe`: the window. It has the KILL button (or press the Pause/Break key), Pause, "Approve each action" (on by default), a live log, the last screenshot and the tray icon.
 - `interface-cli.exe`: one JSON line per call. Exit codes: 0 ok, 1 error, 2 refused or denied.
-  `status`, `log -n N`, `screenshot [--out F] [--window T] [--controls]`, `windows`,
+  `status`, `log -n N`, `usage set P [--resets ISO] [--label T]|show|clear`, `screenshot [--out F] [--window T] [--controls]`, `windows`,
   `click X Y [--button right] [--double] [--screen]`, `move`, `drag X Y X2 Y2`, `scroll --dy N [--at X Y]`,
   `type TEXT|--text-file F|--stdin`, `paste ...`, `key "ctrl+s"`, `focus TITLE`,
   `bridge list|pull [--wait S]|reply --id ID (--text|--text-file|--stdin)`.
@@ -149,7 +154,7 @@ recorded in `last_shot.json` (`iw`, `ih`, `space`) and printed by `screenshot` a
 
 ### Security model
 
-There is no network listener. Pause, kill, the log, and screenshots are files under `%LOCALAPPDATA%\Interface`. An approval is not one of those files. interface-cli always asks the open window over a private per-user named pipe, even if `control.json` says approve-each is off. The window keeps the live switch in memory. It can also remember approve-each across restarts in `approve_each.dpapi`, a user-scope DPAPI file that only the GUI reads and writes, bound to this user's SID and a purpose string. A missing, tampered, or unverifiable value, a DPAPI error, or any machine without DPAPI, falls back to approve-each on. Forging `control.json` cannot turn it off for the next launch. Turning approve-each off, and saving that off value, still requires Windows Hello in the window; turning it on is saved immediately. Kill also saves approve-each back on, so a restart after a panic cannot resume unattended mode without Hello. The window banner and log show when a saved off value was confirmed, for example `Approve-each OFF since Nov 13, 2026, 11:26 AM (saved setting)`. The decision is tied to a one-time nonce and a hash of the action, including resolved screen points and `--out`. Forging `decisions\*.json`, `control.json`, or `gui.json` cannot approve an action or skip the pipe. Windows Hello is only for re-arm, turning approve-each off, paste, and bridge reply, and the prompt belongs to the Interface window. If Hello is not set up, Approve-click actions still work; those four wait for an explicit choice in the window. Nothing runs unless the window is open, it is not paused, and it has not been killed. Approve-each is on by default. Kill and Pause are not restored after a restart.
+There is no network listener. Pause, kill, the log, screenshots, and plan usage are files under `%LOCALAPPDATA%\Interface`. An approval is not one of those files. interface-cli always asks the open window over a private per-user named pipe, even if `control.json` says approve-each is off. The window keeps the live switch in memory. It can also remember approve-each across restarts in `approve_each.dpapi`, a user-scope DPAPI file that only the GUI reads and writes, bound to this user's SID and a purpose string. A missing, tampered, or unverifiable value, a DPAPI error, or any machine without DPAPI, falls back to approve-each on. Forging `control.json` cannot turn it off for the next launch. Turning approve-each off, and saving that off value, still requires Windows Hello in the window; turning it on is saved immediately. Kill also saves approve-each back on, so a restart after a panic cannot resume unattended mode without Hello. The window banner and log show when a saved off value was confirmed, for example `Approve-each OFF since Nov 13, 2026, 11:26 AM (saved setting)`. The decision is tied to a one-time nonce and a hash of the action, including resolved screen points and `--out`. Forging `decisions\*.json`, `control.json`, or `gui.json` cannot approve an action or skip the pipe. Windows Hello is only for re-arm, turning approve-each off, paste, and bridge reply, and the prompt belongs to the Interface window. If Hello is not set up, Approve-click actions still work; those four wait for an explicit choice in the window. Nothing runs unless the window is open, it is not paused, and it has not been killed. Approve-each is on by default. Kill and Pause are not restored after a restart.
 The CLI refuses clicks, scrolls, and keys that would hit Interface (including its tray menu or any window in its process) or a Windows Hello / credential prompt (`CredentialUIBroker.exe` or class `Credential Dialog Xaml Host`). The hit-test is repeated immediately before every button-down and before a drag is released; a refused drag moves back to the start before the button comes up. Type, key, and paste re-check the foreground before each character, chord, or ctrl+v. A missing foreground is retried once after 50 ms, then refused. Injected input is tagged with a `dwExtraInfo` marker, and the Interface window ignores mouse, key, pointer, and touch messages that carry it (including title-bar clicks) when they arrive as `windows_generic_MSG` and match the last `GetMessage` time and position, so a stale tag cannot eat a real click. A failed hit-test is a refusal. If a window cannot be inspected, the refusal says so rather than calling it a Hello prompt. Buttons can't take keyboard focus.
 Closing the window stops everything. The app stores no credentials.
 

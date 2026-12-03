@@ -8,6 +8,7 @@ Everything lives in one folder for this Windows user:
     gui.json             heartbeat from the window: pid, time, hwnd, window rect
     log.jsonl            one line per action, append-only
     last_shot.json       geometry of the last screenshot, so x,y map to the screen
+    usage.json           optional Grok Bot plan-usage snapshot, written by the CLI
     shots\\               screenshots written by `screenshot`
     bridge\\              the Grok Bot (bridge) provider mailbox
 

@@ -25,13 +25,14 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__, hello, prefs, state
+from . import __version__, hello, prefs, state, usage
 from .approvals import ApprovalOffice, PipeServer
 from .identity import APP_USER_MODEL_ID, acquire_single_instance, windows_mutex
 
@@ -50,6 +51,10 @@ QPushButton#Approve { background: #1f6b44; border: 1px solid #39b779; font-weigh
 QPushButton#Deny { background: #6b1f2a; border: 1px solid #b73946; font-weight: 700; }
 QLabel#State { font-size: 18px; font-weight: 800; }
 QLabel#Dim { color: #8b8c9a; }
+QProgressBar#UsageBar { background: #0d0b12; border: 1px solid #2c2840; border-radius: 5px; max-height: 8px; }
+QProgressBar#UsageBar::chunk { border-radius: 4px; }
+QLabel#UsageCaption { font-size: 12px; }
+QLabel#UsageHint { color: #8b8c9a; font-size: 12px; }
 """
 
 
@@ -324,6 +329,31 @@ class InterfaceWindow(QMainWindow):
         row.addStretch()
         lay.addLayout(row)
 
+        self.usage_panel = QWidget()
+        self.usage_panel.setObjectName("UsagePanel")
+        usage_lay = QVBoxLayout(self.usage_panel)
+        usage_lay.setContentsMargins(0, 0, 0, 0)
+        usage_lay.setSpacing(4)
+        self.usage_bar = QProgressBar()
+        self.usage_bar.setObjectName("UsageBar")
+        self.usage_bar.setRange(0, 100)
+        self.usage_bar.setTextVisible(False)
+        self.usage_bar.setFixedHeight(8)
+        usage_lay.addWidget(self.usage_bar)
+        usage_row = QHBoxLayout()
+        usage_row.setContentsMargins(0, 0, 0, 0)
+        self.usage_caption = QLabel()
+        self.usage_caption.setObjectName("UsageCaption")
+        self.usage_caption.setTextFormat(Qt.TextFormat.PlainText)
+        self.usage_hint = QLabel()
+        self.usage_hint.setObjectName("UsageHint")
+        self.usage_hint.setTextFormat(Qt.TextFormat.PlainText)
+        usage_row.addWidget(self.usage_caption, 1)
+        usage_row.addWidget(self.usage_hint, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        usage_lay.addLayout(usage_row)
+        self.usage_panel.hide()
+        lay.addWidget(self.usage_panel)
+
         self.ask_panel = QFrame()
         self.ask_panel.setObjectName("Panel")
         ap = QVBoxLayout(self.ask_panel)
@@ -397,6 +427,7 @@ class InterfaceWindow(QMainWindow):
         self.panic_timer.timeout.connect(self.check_panic)
         self.panic_timer.start(60)
         self.refresh_state()
+        self.refresh_usage()
         self.heartbeat()
 
     # --- tray ----------------------------------------------------------------
@@ -708,9 +739,28 @@ class InterfaceWindow(QMainWindow):
         stamp = time.strftime("%H:%M:%S", time.localtime(ts))
         self.log_view.appendPlainText(f"{stamp}  {status:<8} {kind:<12} {detail}")
 
+    def refresh_usage(self, now: float | None = None) -> None:
+        """Show or hide the plan-usage bar from usage.json."""
+        rec = usage.load()
+        if rec is None:
+            self.usage_panel.hide()
+            return
+        view = usage.present(rec, now)
+        self.usage_bar.setValue(view.percent)
+        self.usage_bar.setStyleSheet(
+            "QProgressBar#UsageBar { background: #0d0b12; border: 1px solid #2c2840;"
+            " border-radius: 5px; max-height: 8px; }"
+            f"QProgressBar#UsageBar::chunk {{ background: {view.color}; border-radius: 4px; }}"
+        )
+        self.usage_caption.setText(view.caption)
+        self.usage_caption.setStyleSheet(f"color: {view.text_color}; font-size: 12px;")
+        self.usage_hint.setText(view.hint)
+        self.usage_panel.show()
+
     def poll(self) -> None:
         # Do not copy killed, paused, or approve_each back from control.json.
         self.refresh_state()
+        self.refresh_usage()
         entries, self.log_offset = state.read_log(self.log_offset)
         for e in entries:
             self._log_line(float(e.get("ts") or time.time()), str(e.get("kind")), str(e.get("status")), str(e.get("detail") or ""))
