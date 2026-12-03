@@ -38,6 +38,7 @@ a = Analysis(
         "iface.approvals",
         "iface.hello",
         "iface.prefs",
+        "iface.usage",
     ],
     hookspath=[],
     hooksconfig={},

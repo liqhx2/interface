@@ -82,14 +82,14 @@ def test_usage_set_show_and_clear_round_trip(home, capsys):
     from iface.usage import load
 
     code, out = run_cli(
-        ["usage", "set", "42", "--resets", "2026-12-07T09:00:00-05:00", "--label", "Grok Bot usage"],
+        ["usage", "set", "42", "--resets", "2026-12-07T09:00:00-05:00"],
         capsys,
     )
     assert code == 0 and out["ok"] is True
     rec = out["usage"]
     assert rec["percent"] == 42 and rec["stale"] is False
     assert rec["resets"] == "2026-12-07T09:00:00-05:00"
-    assert rec["label"] == "Grok Bot usage"
+    assert rec["label"] == "Queue usage"
     assert (home / "usage.json").is_file()
     stored = load()
     assert stored is not None and stored["percent"] == 42
@@ -178,14 +178,14 @@ def test_present_formats_local_reset_and_updated_hint():
     rec = {
         "percent": 42,
         "updated_at": now - 2 * 3600,
-        "label": "Grok Bot usage",
+        "label": "Queue usage",
         "resets": "2026-12-07T14:00:00Z",
     }
     view = present(rec, now)
     assert view.percent == 42
     assert view.stale is False
     assert view.color == COLOR_GREEN
-    assert view.caption == "Grok Bot usage 42% · " + format_resets("2026-12-07T14:00:00Z")
+    assert view.caption == "Queue usage 42% · " + format_resets("2026-12-07T14:00:00Z")
     assert view.hint == "updated 2h ago"
     # A fixed offset must convert into the local clock.
     assert format_resets("2026-12-07T09:00:00-05:00") == format_resets("2026-12-07T14:00:00Z")
@@ -259,7 +259,7 @@ def test_usage_bar_hidden_until_set_and_after_clear(home, monkeypatch):
     win.refresh_usage()
     assert not win.usage_panel.isHidden()
     assert win.usage_bar.value() == 42
-    assert "Grok Bot usage 42%" in win.usage_caption.text()
+    assert "Queue usage 42%" in win.usage_caption.text()
     assert "resets Mon 9:00 AM" in win.usage_caption.text()
     assert "updated 2h ago" in win.usage_hint.text()
     assert "stale" not in win.usage_hint.text()

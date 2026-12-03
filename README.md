@@ -3,7 +3,7 @@
 A small Windows app that lets an AI agent (Grok Bot) drive your
 desktop **one approved step at a time**, with a kill switch you can always reach.
 
-> **Status: early (0.1.0), Windows only.** Interface sends real mouse and
+> **Status: early (0.1.1), Windows only.** Interface sends real mouse and
 > keyboard input. Read the security model below before you use it, and keep
 > "Approve each action" on.
 
@@ -11,7 +11,7 @@ desktop **one approved step at a time**, with a kill switch you can always reach
 
 Get the latest build from the
 [**Releases page**](https://github.com/sevinOG/interface/releases/latest):
-download `Interface-0.1.0-win64.zip`, unzip it anywhere, and run
+download `Interface-0.1.1-win64.zip`, unzip it anywhere, and run
 `Interface.exe`. No Python is needed.
 
 - Windows 10/11, 64-bit.
@@ -86,8 +86,8 @@ the window is closed, paused, or killed.
 > request expires after 90 seconds. Never try to approve your own actions.
 > If you can read the user's Grok Bot plan usage, push it with
 > `interface-cli usage set <percent> --resets <ISO8601>` (and optionally
-> `--label`) so the window can show it. `usage show` and `usage clear` also
-> need no approval.
+> `--label`) so the window can show it as Queue usage. `usage show` and
+> `usage clear` also need no approval.
 
 **3. The commands** (these are all of them):
 
@@ -95,7 +95,7 @@ the window is closed, paused, or killed.
 |---|---|
 | `status` | window, pause, kill and approve-each state (no approval needed) |
 | `log -n N` | the last N actions (no approval needed) |
-| `usage set P [--resets ISO] [--label T]`, `usage show`, `usage clear` | Grok Bot plan usage in the window (no approval needed) |
+| `usage set P [--resets ISO] [--label T]`, `usage show`, `usage clear` | Queue usage in the window (no approval needed) |
 | `screenshot [--out F] [--window T] [--controls] [--max-width N] [--scale F] [--no-cursor]` | save a PNG of the desktop or one window |
 | `windows` | list visible window titles |
 | `focus TITLE` | bring a window to the front |

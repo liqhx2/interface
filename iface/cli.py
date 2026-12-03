@@ -44,12 +44,12 @@ def build_parser() -> argparse.ArgumentParser:
     lg = sub.add_parser("log", help="recent actions")
     lg.add_argument("-n", type=int, default=20)
 
-    u = sub.add_parser("usage", help="Grok Bot plan usage shown in the window")
+    u = sub.add_parser("usage", help="Queue usage shown in the window")
     us = u.add_subparsers(dest="usage_cmd", required=True)
     stt = us.add_parser("set", help="push a usage snapshot (no approval)")
     stt.add_argument("percent", help="used percent, 0 to 100")
     stt.add_argument("--resets", default="", help="ISO 8601 time when the plan usage resets")
-    stt.add_argument("--label", default="", help="short label (default: Grok Bot usage)")
+    stt.add_argument("--label", default="", help="short label (default: Queue usage)")
     us.add_parser("clear", help="hide the usage bar")
     us.add_parser("show", help="print the stored usage snapshot")
 

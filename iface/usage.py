@@ -2,8 +2,9 @@
 
 Interface cannot fetch plan usage itself. Grok Bot reads the user's plan and
 pushes a snapshot with ``interface-cli usage set``. The window reads
-``usage.json`` in the data folder. After six hours without an update the bar
-is marked stale. A missing, cleared, or invalid file hides the bar.
+``usage.json`` in the data folder and captions the bar "Queue usage" by
+default. After six hours without an update the bar is marked stale. A
+missing, cleared, or invalid file hides the bar.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ USAGE_FILE = "usage.json"
 STALE_AFTER = 6 * 3600  # seconds
 AMBER_AT = 75
 RED_AT = 90
-DEFAULT_LABEL = "Grok Bot usage"
+DEFAULT_LABEL = "Queue usage"
 MAX_LABEL = 40
 COLOR_GREEN = "#8fd4a8"
 COLOR_AMBER = "#f5c97a"
