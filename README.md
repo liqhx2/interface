@@ -78,7 +78,7 @@ the window is closed, paused, or killed.
 
 > Interface is running on this PC. Use `interface-cli.exe` (in
 > `<path to the Interface folder>`) to see and control the desktop. Each call
-> prints one JSON line and exits 0 (ok), 1 (error) or 2 (refused or denied).
+> prints one JSON line and exits 0 (ok), 1 (error), 2 (refused or denied), or 3 (`wait` timed out).
 > Start with `interface-cli status`, then `interface-cli screenshot` and look at
 > the saved image. Click coordinates are pixels of that last screenshot. Take a
 > new screenshot after anything changes. The human approves every action in the
@@ -99,6 +99,7 @@ the window is closed, paused, or killed.
 | `screenshot [--out F] [--window T] [--monitor N] [--controls] [--max-width N] [--scale F] [--no-cursor]` | save a PNG of the desktop, one window, or one monitor (`--window` and `--monitor` are exclusive) |
 | `windows` | list visible window titles |
 | `focus TITLE` | bring a window to the front |
+| `wait --window T`, `--gone T`, `--focused T`, `--text S [--in T]` | block until that window or UI Automation text matches (`--timeout`, `--regex`, `--exact`) |
 | `click X Y [--button right] [--double]` | click at a point of the last screenshot |
 | `move X Y`, `drag X Y X2 Y2` | move the pointer, or left-drag |
 | `scroll --dy N [--at X Y]` | wheel notches (negative scrolls down) |
@@ -109,6 +110,15 @@ the window is closed, paused, or killed.
 `click`, `move`, `drag` and `scroll --at` take `--screen` (raw screen pixels) or
 `--space WxH` (coordinates as shown in a viewer that scaled the screenshot).
 Run `interface-cli <command> -h` for the exact options.
+
+`wait` does not click or type, and it does not ask for approval. It still needs the Interface window open, and Kill, Pause, or closing the window stops it. Matching is case-insensitive. The default is a substring; `--exact` is the whole string and `--regex` is a regular expression. `--text` reads UI Automation names and values (not OCR). On a match the JSON has `matched`, `window` (`hwnd` and `title`, or null when a window is gone), `elapsed` seconds, and `text` when you asked for text. Exit 0 on a match. Exit 3 is a timeout: `{"ok":false,"error":"timeout",...}`.
+
+```
+interface-cli wait --window notepad
+interface-cli wait --gone "Save As" --timeout 10
+interface-cli wait --focused "（Personal Mode）"
+interface-cli wait --text Ready --in "Visual Studio Code"
+```
 
 **4. You approve each step.** With "Approve each action" on (the default), the
 window shows what the agent wants to do, with Approve and Deny buttons. KILL
@@ -127,8 +137,9 @@ A standalone Windows control window that lets Grok Bot drive the desktop through
 The desktop primitives (screenshot, mouse, keyboard, window lookup) ship inside the Interface package.
 
 - `Interface.exe`: the window. It has the KILL button (or press the Pause/Break key), Pause, "Approve each action" (on by default), a live log, the last screenshot and the tray icon.
-- `interface-cli.exe`: one JSON line per call. Exit codes: 0 ok, 1 error, 2 refused or denied.
+- `interface-cli.exe`: one JSON line per call. Exit codes: 0 ok, 1 error, 2 refused or denied, 3 `wait` timed out.
   `status`, `log -n N`, `usage set P [--resets ISO] [--label T]|show|clear`, `screenshot [--out F] [--window T] [--monitor N] [--controls]`, `windows`,
+  `wait [--window T|--gone T|--focused T] [--text S] [--in T] [--timeout S] [--regex|--exact]`,
   `click X Y [--button right] [--double] [--screen]`, `move`, `drag X Y X2 Y2`, `scroll --dy N [--at X Y]`,
   `type TEXT|--text-file F|--stdin`, `paste ...`, `key "ctrl+s"`, `focus TITLE`,
   `bridge list|pull [--wait S]|reply --id ID (--text|--text-file|--stdin)`.

@@ -41,6 +41,7 @@ a = Analysis(
         "iface.usage",
         "iface.stdio",
         "iface.dpi",
+        "iface.wait",
     ],
     hookspath=[],
     hooksconfig={},
