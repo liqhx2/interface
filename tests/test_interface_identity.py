@@ -53,7 +53,7 @@ def test_packaging_spec_uses_interface_icon_and_pyside6():
     text = (ROOT / "interface.spec").read_text(encoding="utf-8")
     assert "assets/interface.ico" in text
     assert "assets/interface.png" in text
-    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi"):
+    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi", "iface.wait"):
         assert name in text
     assert "rth_boot.py" in text
     assert "PySide6.QtWidgets" in text
@@ -96,9 +96,9 @@ def _surface(parser):
 
 
 def test_cli_protocol_surface_is_unchanged():
-    from iface.cli import EXIT_ERR, EXIT_OK, EXIT_REFUSED, build_parser
+    from iface.cli import EXIT_ERR, EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT, build_parser
 
-    assert (EXIT_OK, EXIT_ERR, EXIT_REFUSED) == (0, 1, 2)
+    assert (EXIT_OK, EXIT_ERR, EXIT_REFUSED, EXIT_TIMEOUT) == (0, 1, 2, 3)
     parser = build_parser()
     assert parser.prog == "interface-cli"
     assert _surface(parser) == {
@@ -130,6 +130,21 @@ def test_cli_protocol_surface_is_unchanged():
             "paste": {"options": [("--text-file",), ("--stdin",)], "positionals": ["text"], "commands": {}},
             "key": {"options": [], "positionals": ["keys"], "commands": {}},
             "focus": {"options": [], "positionals": ["title"], "commands": {}},
+            "wait": {
+                "options": [
+                    ("--window",),
+                    ("--gone",),
+                    ("--focused",),
+                    ("--text",),
+                    ("--in",),
+                    ("--timeout",),
+                    ("--interval",),
+                    ("--regex",),
+                    ("--exact",),
+                ],
+                "positionals": [],
+                "commands": {},
+            },
             "bridge": {
                 "options": [],
                 "positionals": [],

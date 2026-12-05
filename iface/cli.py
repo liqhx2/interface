@@ -17,7 +17,7 @@ from typing import Any
 from . import actions, approvals, state
 from .stdio import configure_stdio, emit_json
 
-EXIT_OK, EXIT_ERR, EXIT_REFUSED = 0, 1, 2
+EXIT_OK, EXIT_ERR, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 2, 3
 LOCK_STALE = 180.0
 
 
@@ -104,6 +104,19 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("keys")
     f = sub.add_parser("focus", help="bring a window to the front by title")
     f.add_argument("title")
+
+    w = sub.add_parser("wait", help="block until a window or on-screen text matches")
+    wg = w.add_mutually_exclusive_group()
+    wg.add_argument("--window", help="wait until a top-level window title matches")
+    wg.add_argument("--gone", help="wait until no top-level window title matches")
+    wg.add_argument("--focused", help="wait until the foreground window title matches")
+    w.add_argument("--text", help="wait until this UI Automation name or value appears")
+    w.add_argument("--in", dest="in_window", default="", metavar="TITLE",
+                   help="with --text: only look inside a window whose title matches")
+    w.add_argument("--timeout", type=float, default=30, help="seconds to wait (default 30)")
+    w.add_argument("--interval", type=float, default=0.25, help="seconds between checks (default 0.25)")
+    w.add_argument("--regex", action="store_true", help="patterns are regular expressions (case-insensitive)")
+    w.add_argument("--exact", action="store_true", help="match the whole string, not a substring")
 
     b = sub.add_parser("bridge", help="the Grok Bot (bridge) provider mailbox")
     bs = b.add_subparsers(dest="bridge_cmd", required=True)
@@ -313,6 +326,58 @@ def cmd_usage(ns: argparse.Namespace) -> int:
         return _emit({"ok": False, "error": str(exc)}, EXIT_REFUSED)
 
 
+def cmd_wait(ns: argparse.Namespace) -> int:
+    """Block until a window or UI Automation text matches. Read-only.
+
+    The Interface window must be open. Kill, Pause, or closing that window
+    stops the wait. It does not ask for approval and does not take the action lock.
+    """
+    from .wait import WaitError, WaitStopped, WaitTimeout, build_spec, live_desktop, live_texts, wait_until
+
+    try:
+        spec, timeout, interval = build_spec(
+            window=ns.window,
+            gone=ns.gone,
+            focused=ns.focused,
+            text=ns.text,
+            in_window=ns.in_window,
+            regex=ns.regex,
+            exact=ns.exact,
+            timeout=ns.timeout,
+            interval=ns.interval,
+        )
+    except WaitError as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+
+    def stopped() -> str | None:
+        return state.gate(state.Control.load(), state.Heartbeat.load())
+
+    why = stopped()
+    if why:
+        return _emit({"ok": False, "refused": why}, EXIT_REFUSED)
+    try:
+        result = wait_until(
+            spec,
+            timeout=timeout,
+            interval=interval,
+            snapshot=live_desktop,
+            texts_for=live_texts,
+            should_stop=stopped,
+        )
+    except WaitTimeout as exc:
+        state.log_event("wait", "timeout", spec.matched_name, {"timeout": timeout})
+        return _emit(
+            {"ok": False, "error": "timeout", "condition": spec.matched_name, "elapsed": exc.elapsed, "timeout": timeout},
+            EXIT_TIMEOUT,
+        )
+    except WaitStopped as exc:
+        state.log_event("wait", "refused", exc.reason, {"condition": spec.matched_name})
+        return _emit({"ok": False, "refused": exc.reason, "elapsed": exc.elapsed}, EXIT_REFUSED)
+    window = result.get("window") or {}
+    state.log_event("wait", "done", str(result.get("matched") or ""), {"title": window.get("title")})
+    return _emit({"ok": True, **result}, EXIT_OK)
+
+
 def cmd_status(_ns) -> int:
     c, b = state.Control.load(), state.Heartbeat.load()
     return _emit(
@@ -390,6 +455,8 @@ def _main(argv: list[str] | None) -> int:
         return cmd_usage(ns)
     if ns.cmd == "bridge":
         return cmd_bridge(ns)
+    if ns.cmd == "wait":
+        return cmd_wait(ns)
     return cmd_action(ns)
 
 

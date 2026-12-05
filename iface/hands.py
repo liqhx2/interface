@@ -1794,6 +1794,62 @@ def read_controls(hwnd: int) -> list[Control]:
         _release(uia)
 
 
+def element_texts(hwnd: int) -> list[str]:
+    """UI Automation names and values under one window. No OCR.
+
+    Empty when this is not Windows, the window is gone, or Automation is unavailable.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return []
+    uia = None
+    root = None
+    walker = None
+    try:
+        uia = _uia()
+        root = _element_from_handle(uia, hwnd)
+        if root is None:
+            return []
+        walker = _walker(uia)
+        found: list[str] = []
+        _collect_element_texts(walker, root, 0, found, [0])
+        return found
+    except Exception:
+        return []
+    finally:
+        _release(walker)
+        _release(root)
+        _release(uia)
+
+
+def _push_visible_text(found: list[str], text: str) -> None:
+    text = " ".join((text or "").split())
+    if text and text not in found and len(found) < 400:
+        found.append(text[:2000])
+
+
+def _collect_element_texts(
+    walker: ctypes.c_void_p,
+    elem: ctypes.c_void_p,
+    depth: int,
+    found: list[str],
+    visits: list[int],
+) -> None:
+    if depth > 12 or len(found) >= 400 or visits[0] > 800:
+        return
+    visits[0] += 1
+    _push_visible_text(found, _bstr(elem, 23))
+    _push_visible_text(found, _value_text(elem))
+    child = _child(walker, elem, 4)
+    while child is not None and len(found) < 400 and visits[0] <= 800:
+        nxt = None
+        try:
+            _collect_element_texts(walker, child, depth + 1, found, visits)
+            nxt = _child(walker, child, 6)
+        finally:
+            _release(child)
+        child = nxt
+
+
 def _wm_gettext(hwnd: int, limit: int = 8000) -> str:
     """Edit control text. Does not type or change the clipboard."""
     if not hwnd or sys.platform != "win32":
