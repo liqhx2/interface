@@ -14,6 +14,10 @@ import threading
 import time
 import uuid
 
+from .dpi import set_process_dpi_aware
+
+set_process_dpi_aware()  # before Qt loads, so capture and clicks share physical pixels
+
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (

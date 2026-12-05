@@ -96,7 +96,7 @@ the window is closed, paused, or killed.
 | `status` | window, pause, kill and approve-each state (no approval needed) |
 | `log -n N` | the last N actions (no approval needed) |
 | `usage set P [--resets ISO] [--label T]`, `usage show`, `usage clear` | Queue usage in the window (no approval needed) |
-| `screenshot [--out F] [--window T] [--controls] [--max-width N] [--scale F] [--no-cursor]` | save a PNG of the desktop or one window |
+| `screenshot [--out F] [--window T] [--monitor N] [--controls] [--max-width N] [--scale F] [--no-cursor]` | save a PNG of the desktop, one window, or one monitor (`--window` and `--monitor` are exclusive) |
 | `windows` | list visible window titles |
 | `focus TITLE` | bring a window to the front |
 | `click X Y [--button right] [--double]` | click at a point of the last screenshot |
@@ -128,7 +128,7 @@ The desktop primitives (screenshot, mouse, keyboard, window lookup) ship inside 
 
 - `Interface.exe`: the window. It has the KILL button (or press the Pause/Break key), Pause, "Approve each action" (on by default), a live log, the last screenshot and the tray icon.
 - `interface-cli.exe`: one JSON line per call. Exit codes: 0 ok, 1 error, 2 refused or denied.
-  `status`, `log -n N`, `usage set P [--resets ISO] [--label T]|show|clear`, `screenshot [--out F] [--window T] [--controls]`, `windows`,
+  `status`, `log -n N`, `usage set P [--resets ISO] [--label T]|show|clear`, `screenshot [--out F] [--window T] [--monitor N] [--controls]`, `windows`,
   `click X Y [--button right] [--double] [--screen]`, `move`, `drag X Y X2 Y2`, `scroll --dy N [--at X Y]`,
   `type TEXT|--text-file F|--stdin`, `paste ...`, `key "ctrl+s"`, `focus TITLE`,
   `bridge list|pull [--wait S]|reply --id ID (--text|--text-file|--stdin)`.
@@ -139,7 +139,12 @@ The desktop primitives (screenshot, mouse, keyboard, window lookup) ship inside 
 `click`, `move`, `drag` and `scroll --at` read x,y as pixels of the **saved** last screenshot. Its size is
 recorded in `last_shot.json` (`iw`, `ih`, `space`) and printed by `screenshot` and `status`.
 
-- Default size: long edge capped at 1280 (e.g. 1280x720 on a 16:9 desktop).
+- Default size: long edge capped at 1280 (e.g. 1280x720 on a 16:9 desktop, 1280x800 on 16:10).
+- The capture is physical pixels. The process is per-monitor DPI aware, so a 125% or 150%
+  display and a monitor that starts at a negative position use the same pixels for the image
+  and for clicks. `screenshot --monitor 1` is the leftmost panel, `screenshot --monitor primary`
+  is the primary, and `screenshot --window TITLE` is that window. All three record the physical
+  rectangle in `last_shot.json` (`vx`, `vy`, `vw`, `vh`); image x,y (including 1280x800) map onto it.
 - `screenshot --max-width N`: the saved PNG is exactly `N` px wide (never more than the physical width),
   and the height keeps the aspect ratio. Use the width your image viewer actually shows, so the
   viewer pixels and click pixels are the same. Example: `screenshot --max-width 1024` gives 1024x576.

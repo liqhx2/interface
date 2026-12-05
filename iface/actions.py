@@ -98,6 +98,16 @@ def validate(kind: str, args: dict) -> dict:
             a["scale"] = sc
         else:
             a.pop("scale", None)
+        window = str(a.get("window") or "").strip()
+        if "window" in a:
+            a["window"] = window
+        monitor = a.get("monitor")
+        if monitor not in (None, "", 0):
+            a["monitor"] = parse_monitor(monitor)
+        else:
+            a.pop("monitor", None)
+        if a.get("window") and a.get("monitor"):
+            raise ActionError("use either --window or --monitor, not both")
     a["screen"] = bool(a.get("screen"))
     space = a.get("space")
     if space not in (None, ""):
@@ -107,6 +117,24 @@ def validate(kind: str, args: dict) -> dict:
     else:
         a.pop("space", None)
     return a
+
+
+def parse_monitor(monitor: Any) -> int | str:
+    """'primary' or a 1-based index. 1 is the leftmost monitor."""
+    if isinstance(monitor, bool) or monitor is None:
+        raise ActionError("--monitor must be 'primary' or a number from 1")
+    if isinstance(monitor, int):
+        number = monitor
+    else:
+        text = str(monitor).strip().lower()
+        if text in {"primary", "main"}:
+            return "primary"
+        if not text.isdigit():
+            raise ActionError("--monitor must be 'primary' or a number from 1")
+        number = int(text)
+    if not 1 <= number <= 32:
+        raise ActionError("--monitor must be from 1 to 32")
+    return number
 
 
 def parse_space(space: Any) -> tuple[int, int]:
@@ -175,7 +203,12 @@ def summarize(kind: str, a: dict) -> str:
     if kind == "focus":
         return f"focus window matching {a['title']!r}"
     if kind == "screenshot":
-        target = f"window {a['window']!r}" if a.get("window") else "whole desktop"
+        if a.get("monitor"):
+            target = f"monitor {a['monitor']}"
+        elif a.get("window"):
+            target = f"window {a['window']!r}"
+        else:
+            target = "whole desktop"
         size = ""
         if a.get("max_width"):
             size += f", max width {a['max_width']}"
@@ -387,9 +420,21 @@ def guard_self(kind: str, points: list[tuple[int, int]], beat: state.Heartbeat, 
         raise ActionError(reason)
 
 
-def shot_meta(shot: Any, *, path: str, window: str, max_width: int | None = None, scale: float | None = None) -> dict:
-    """last_shot.json: the saved image is iw x ih; click/drag image coords are in that space."""
-    return {
+def shot_meta(
+    shot: Any,
+    *,
+    path: str,
+    window: str,
+    max_width: int | None = None,
+    scale: float | None = None,
+    monitor: int | None = None,
+) -> dict:
+    """last_shot.json: the saved image is iw x ih; click/drag image coords are in that space.
+
+    vx, vy, vw, vh are the physical rectangle that was captured. The origin
+    is negative when that rectangle starts left of or above the primary.
+    """
+    meta = {
         "path": path,
         "vx": shot.vx, "vy": shot.vy, "vw": shot.vw, "vh": shot.vh,
         "iw": shot.iw, "ih": shot.ih,
@@ -399,6 +444,9 @@ def shot_meta(shot: Any, *, path: str, window: str, max_width: int | None = None
         "window": window,
         "ts": time.time(),
     }
+    if monitor:
+        meta["monitor"] = int(monitor)
+    return meta
 
 
 # --- Windows execution -------------------------------------------------------
@@ -409,19 +457,11 @@ def _need_windows() -> None:
         raise ActionError("this action needs Windows")
 
 
-def set_dpi_aware() -> None:
-    """Match Qt: per-monitor v2, so capture and input share physical pixels."""
-    if sys.platform != "win32":
-        return
-    import ctypes
+def set_dpi_aware() -> str | None:
+    """Per-monitor v2, with fallbacks, so capture and input share physical pixels."""
+    from .dpi import set_process_dpi_aware
 
-    try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except Exception:
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except Exception:
-            pass
+    return set_process_dpi_aware()
 
 
 def foreground_hwnd() -> int:
@@ -466,9 +506,19 @@ def run(
         region = None
         title = ""
         hwnd = 0
+        monitor_index = None
         if a.get("window"):
             hwnd, title = _find_window(str(a["window"]))
             region = H.window_rect(hwnd)
+        elif a.get("monitor"):
+            from .dpi import monitor_rect, select_monitor
+
+            try:
+                chosen = select_monitor(H.list_monitors(), a["monitor"])
+            except ValueError as exc:
+                raise ActionError(str(exc)) from None
+            region = monitor_rect(chosen)
+            monitor_index = int(chosen["index"])
         mw, sc = a.get("max_width"), a.get("scale")
         size_for = (lambda vw, vh: shot_size(vw, vh, max_width=mw, scale=sc)) if (mw or sc) else None
         shot = H.capture_screen(region, mark_cursor=not a.get("no_cursor"), size_for=size_for)
@@ -476,7 +526,9 @@ def run(
         dest = Path(out) if out else state.home() / "shots" / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src_path), str(dest))
-        meta = shot_meta(shot, path=str(dest), window=title, max_width=mw, scale=sc)
+        meta = shot_meta(
+            shot, path=str(dest), window=title, max_width=mw, scale=sc, monitor=monitor_index,
+        )
         state.save_last_shot(meta)
         result: dict[str, Any] = dict(meta)
         if a.get("controls") and hwnd:

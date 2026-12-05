@@ -19,6 +19,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .dpi import order_monitors, set_process_dpi_aware, virtual_bounds
 from .media import save_encoded
 
 
@@ -238,7 +239,12 @@ def image_to_screen(
     iw: int,
     ih: int,
 ) -> tuple[int, int]:
-    """Map a screenshot pixel onto the virtual desktop, then clamp."""
+    """Map a screenshot pixel onto the captured physical rectangle, then clamp.
+
+    (vx, vy) is the top-left in physical pixels and may be negative. (vw, vh)
+    is that rectangle. (iw, ih) is the saved image (a 16:10 panel is 1280x800
+    once the long edge is capped at 1280).
+    """
     if iw <= 0 or ih <= 0 or vw <= 0 or vh <= 0:
         raise ValueError("bad screen size")
     sx = vx + (float(x) / float(iw)) * vw
@@ -2121,7 +2127,8 @@ def list_top_windows() -> list[tuple[int, str]]:
 
 
 def window_rect(hwnd: int) -> tuple[int, int, int, int]:
-    """(left, top, width, height) in this process's pixel space."""
+    """(left, top, width, height) in physical pixels. The origin may be negative."""
+    set_process_dpi_aware()
     user32 = _user32()
     rect = wintypes.RECT()
     dwmapi = ctypes.windll.dwmapi
@@ -3201,16 +3208,120 @@ def _kernel32():
     return ctypes.windll.kernel32
 
 
-def virtual_screen() -> tuple[int, int, int, int]:
+def _virtual_screen_metrics() -> tuple[int, int, int, int]:
+    """GetSystemMetrics virtual screen. Fallback when enumeration returns nothing."""
     user32 = _user32()
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
     return (
-        int(user32.GetSystemMetrics(76)),
-        int(user32.GetSystemMetrics(77)),
-        int(user32.GetSystemMetrics(78)),
-        int(user32.GetSystemMetrics(79)),
+        int(user32.GetSystemMetrics(76)),  # SM_XVIRTUALSCREEN
+        int(user32.GetSystemMetrics(77)),  # SM_YVIRTUALSCREEN
+        int(user32.GetSystemMetrics(78)),  # SM_CXVIRTUALSCREEN
+        int(user32.GetSystemMetrics(79)),  # SM_CYVIRTUALSCREEN
     )
+
+
+def list_monitors() -> list[dict]:
+    """Attached monitors in physical pixels, ordered left to right.
+
+    Each dict has left, top, width, height, primary, dpi, device, and index
+    (1 is the leftmost). Empty off Windows or when enumeration fails.
+    """
+    if sys.platform != "win32":
+        return []
+    set_process_dpi_aware()
+    user32 = _user32()
+    hmonitor = getattr(wintypes, "HMONITOR", ctypes.c_void_p)
+
+    class _MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    found: list[dict] = []
+    enum_proc = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, hmonitor, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM,
+    )
+    user32.GetMonitorInfoW.argtypes = [hmonitor, ctypes.POINTER(_MONITORINFOEXW)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+    def _cb(hmon, _hdc, lprc, _data):
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        rect = None
+        primary = False
+        device = ""
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            rect = info.rcMonitor
+            primary = bool(info.dwFlags & 1)
+            device = str(info.szDevice or "")
+        elif lprc:
+            rect = lprc.contents
+        if rect is None:
+            return True
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+        if width <= 0 or height <= 0:
+            return True
+        found.append(
+            {
+                "left": int(rect.left),
+                "top": int(rect.top),
+                "width": width,
+                "height": height,
+                "primary": primary,
+                "dpi": _dpi_for_monitor(hmon),
+                "device": device,
+            }
+        )
+        return True
+
+    callback = enum_proc(_cb)
+    user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, enum_proc, wintypes.LPARAM]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    if not user32.EnumDisplayMonitors(None, None, callback, 0):
+        return []
+    return order_monitors(found)
+
+
+def _dpi_for_monitor(monitor) -> int:
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.GetDpiForMonitor.argtypes = [
+            getattr(wintypes, "HMONITOR", ctypes.c_void_p),
+            ctypes.c_int,
+            ctypes.POINTER(wintypes.UINT),
+            ctypes.POINTER(wintypes.UINT),
+        ]
+        shcore.GetDpiForMonitor.restype = ctypes.c_long
+        dx = wintypes.UINT()
+        dy = wintypes.UINT()
+        # MDT_EFFECTIVE_DPI = 0. Needs per-monitor awareness to vary by panel.
+        if shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
+            return int(dx.value)
+    except Exception:
+        pass
+    return 0
+
+
+def virtual_screen() -> tuple[int, int, int, int]:
+    """Physical union of every monitor. The origin may be negative.
+
+    Enumeration is in the process coordinate space, which is physical pixels
+    after per-monitor DPI awareness. GetSystemMetrics is the fallback.
+    """
+    set_process_dpi_aware()
+    monitors = list_monitors()
+    if monitors:
+        try:
+            return virtual_bounds(monitors)
+        except ValueError:
+            pass
+    return _virtual_screen_metrics()
 
 
 def window_physical_rect(hwnd: int) -> tuple[int, int, int, int] | None:
@@ -3346,17 +3457,17 @@ def capture_screen(
     mark_cursor: bool = True,
     size_for: Callable[[int, int], tuple[int, int]] | None = None,
 ) -> Shot:
-    """Grab the virtual desktop, or one window rect. Long edge is at most MAX_EDGE.
+    """Grab the virtual desktop, or one window or monitor rect, in physical pixels.
 
+    The origin is negative when that rectangle starts left of or above the primary.
     size_for(vw, vh) -> (iw, ih) overrides the output image size (Interface uses it
     so the saved image is exactly the size the caller will read coordinates from).
+    The default long edge is at most MAX_EDGE, so a 16:10 panel is 1280x800.
     """
+    set_process_dpi_aware()
     user32, gdi32 = _bind_gdi()
     if region is None:
-        vx = int(user32.GetSystemMetrics(76))
-        vy = int(user32.GetSystemMetrics(77))
-        vw = int(user32.GetSystemMetrics(78))
-        vh = int(user32.GetSystemMetrics(79))
+        vx, vy, vw, vh = virtual_screen()
     else:
         vx, vy, vw, vh = (int(v) for v in region)
     if vw <= 0 or vh <= 0:
@@ -3468,6 +3579,13 @@ def stamp_end_button(
 
 
 def _set_cursor(x: int, y: int) -> None:
+    """Move the pointer in physical pixels. Negative values reach other monitors.
+
+    The click that follows is a relative mouse_event at the current position
+    (dx = 0, dy = 0). An absolute event would squash the virtual desktop,
+    including negative origins, into the 0..65535 range and miss the panel.
+    """
+    set_process_dpi_aware()
     user32 = _user32()
     _set_api(user32.SetCursorPos, [ctypes.c_int, ctypes.c_int], wintypes.BOOL)
     if not user32.SetCursorPos(int(x), int(y)):

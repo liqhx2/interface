@@ -53,8 +53,9 @@ def test_packaging_spec_uses_interface_icon_and_pyside6():
     text = (ROOT / "interface.spec").read_text(encoding="utf-8")
     assert "assets/interface.ico" in text
     assert "assets/interface.png" in text
-    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage"):
+    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi"):
         assert name in text
+    assert "rth_boot.py" in text
     assert "PySide6.QtWidgets" in text
 
 
@@ -116,7 +117,7 @@ def test_cli_protocol_surface_is_unchanged():
                 },
             },
             "screenshot": {
-                "options": [("--out",), ("--window",), ("--no-cursor",), ("--controls",), ("--max-width",), ("--scale",)],
+                "options": [("--out",), ("--window",), ("--monitor",), ("--no-cursor",), ("--controls",), ("--max-width",), ("--scale",)],
                 "positionals": [],
                 "commands": {},
             },

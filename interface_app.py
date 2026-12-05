@@ -7,6 +7,13 @@ import sys
 
 
 def run() -> int:
+    # Before Qt and before any JSON is printed. The frozen build ignores
+    # PYTHONIOENCODING and is not per-monitor DPI aware until we ask.
+    from iface.dpi import set_process_dpi_aware
+    from iface.stdio import configure_stdio
+
+    configure_stdio()
+    set_process_dpi_aware()
     if len(sys.argv) > 1 and sys.argv[1] != "--gui":
         from iface.cli import main as cli_main
 
