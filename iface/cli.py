@@ -9,13 +9,13 @@ Exit codes: 0 done, 1 bad input or error, 2 refused or denied.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
 from typing import Any
 
 from . import actions, approvals, state
+from .stdio import configure_stdio, emit_json
 
 EXIT_OK, EXIT_ERR, EXIT_REFUSED = 0, 1, 2
 LOCK_STALE = 180.0
@@ -55,7 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sh = sub.add_parser("screenshot", help="capture the desktop or one window")
     sh.add_argument("--out", default="", help="PNG path (default: Interface\\shots)")
-    sh.add_argument("--window", default="", help="capture only the window whose title contains this")
+    cap = sh.add_mutually_exclusive_group()
+    cap.add_argument("--window", default="", help="capture only the window whose title contains this")
+    cap.add_argument(
+        "--monitor",
+        default="",
+        help="capture one monitor: 1 is the leftmost, or 'primary'",
+    )
     sh.add_argument("--no-cursor", action="store_true", help="do not draw the magenta pointer cross")
     sh.add_argument("--controls", action="store_true", help="with --window: list UI Automation controls at image coords")
     sh.add_argument("--max-width", type=int, default=0, metavar="N",
@@ -118,8 +124,8 @@ def action_args(ns: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     """Map parsed CLI args to (kind, raw action args)."""
     cmd = ns.cmd
     if cmd == "screenshot":
-        return cmd, {"window": ns.window, "no_cursor": ns.no_cursor, "controls": ns.controls,
-                     "max_width": ns.max_width, "scale": ns.scale}
+        return cmd, {"window": ns.window, "monitor": ns.monitor, "no_cursor": ns.no_cursor,
+                     "controls": ns.controls, "max_width": ns.max_width, "scale": ns.scale}
     if cmd == "windows":
         return cmd, {}
     if cmd == "click":
@@ -177,7 +183,7 @@ class _Lock:
 
 
 def _emit(obj: dict, code: int) -> int:
-    print(json.dumps(obj, ensure_ascii=False))
+    emit_json(obj)
     return code
 
 
@@ -363,6 +369,7 @@ def cmd_bridge(ns: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     try:
         return _main(argv)
     except state.StateError as exc:

@@ -346,6 +346,7 @@ SHOT_720 = {"vx": 0, "vy": 0, "vw": 2560, "vh": 1440, "iw": 1280, "ih": 720}
         (1920, 1080, {"scale": 3.0}, (1920, 1080)),
         (3840, 1080, {"max_width": 1024, "scale": 0.5}, (640, 180)),  # both: the smaller wins
         (800, 1200, {"max_width": 400}, (400, 600)),        # portrait window
+        (1920, 1200, {}, (1280, 800)),                      # 16:10, long edge 1280
     ],
 )
 def test_shot_size(vw, vh, kw, want):

@@ -39,10 +39,12 @@ a = Analysis(
         "iface.hello",
         "iface.prefs",
         "iface.usage",
+        "iface.stdio",
+        "iface.dpi",
     ],
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(root / "hooks" / "rth_boot.py")],
     excludes=[
         "tkinter", "matplotlib", "numpy", "PIL",
         # Qt modules Interface never uses; PyInstaller's PySide6 hooks would
