@@ -2291,12 +2291,33 @@ def window_process_id(hwnd: int) -> int:
 
 
 def window_root_at_point(x: int, y: int) -> int:
-    """Root window under a physical screen point."""
+    """Root window under a physical screen point.
+
+    The click-through annotation overlay is skipped so hit-testing still
+    sees the window underneath. A failed lookup still returns 0.
+    """
     user32 = _user32()
     _set_api(user32.WindowFromPoint, [wintypes.POINT], wintypes.HWND)
     hwnd = int(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
     if not hwnd:
         return 0
+    overlay = 0
+    try:
+        from .state import Heartbeat
+
+        overlay = int(Heartbeat.load().overlay_hwnd or 0)
+    except Exception:
+        overlay = 0
+    try:
+        from .overlay import is_overlay_hwnd, window_below_point
+
+        if is_overlay_hwnd(hwnd, overlay) or (overlay and root_hwnd(hwnd) == overlay):
+            below = window_below_point(int(x), int(y), {hwnd, overlay, root_hwnd(hwnd)})
+            hwnd = int(below or 0)
+            if not hwnd:
+                return 0
+    except Exception:
+        pass
     return root_hwnd(hwnd)
 
 
@@ -2626,10 +2647,36 @@ def is_current_retrieved_message(
         return False
 
 
+def native_ptr_address(message) -> int:
+    """Integer address of a Qt nativeEvent ``message`` pointer.
+
+    Never use ``message or 0``. PySide6 6.12 ``shiboken6.VoidPtr`` can be
+    falsy, or raise on ``bool()`` when the pointer has no size, even when
+    the address is a valid non-zero ``MSG*``. ``int(message)`` still works.
+    """
+    if message is None:
+        return 0
+    if isinstance(message, bool):
+        return int(message)
+    if isinstance(message, int):
+        return message
+    try:
+        return int(message)
+    except Exception:
+        pass
+    value = getattr(message, "value", None)
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except Exception:
+        return 0
+
+
 def native_message_record(message) -> tuple[int, int, int, tuple[int, int]]:
     """Read MSG.message, wParam, time, and pt from a native event pointer."""
-    addr = int(message or 0)
-    if not addr:
+    addr = native_ptr_address(message)
+    if addr == 0:
         return 0, 0, 0, (0, 0)
     msg = ctypes.cast(addr, ctypes.POINTER(_MSG)).contents
     return (
@@ -3731,6 +3778,7 @@ def _type_text(
     should_cancel: Callable[[], bool] | None,
     *,
     before_key: Callable[[], None] | None = None,
+    delay: float = 0.008,
 ) -> str:
     if len(text) > TYPE_CAP:
         text = text[:TYPE_CAP]
@@ -3753,7 +3801,7 @@ def _type_text(
             for i in range(0, len(data), 2):
                 _send_unicode(int.from_bytes(data[i : i + 2], "little"))
         count += 1
-        time.sleep(0.008)
+        time.sleep(max(0.0, float(delay)))
     note = f"typed {count} characters"
     if len(text) >= TYPE_CAP:
         note += f" (capped at {TYPE_CAP})"

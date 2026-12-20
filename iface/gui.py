@@ -23,9 +23,11 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QPlainTextEdit,
@@ -36,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, hello, prefs, state, usage
+from . import __version__, annotate, confirm, cursor as agent_cursor, hello, hooks, hotkey, hud, overlay, prefs, speed, state, usage, voice
 from .approvals import ApprovalOffice, PipeServer
 from .identity import APP_USER_MODEL_ID, acquire_single_instance, windows_mutex
 
@@ -147,7 +149,11 @@ def should_eat_native_input(
         return False
     from . import hands as H
 
-    return H.should_ignore_injected(int(message or 0), int(extra or 0))
+    # ``message`` here is a WM_* id, not a Qt pointer. Still avoid truthiness
+    # so a VoidPtr-like object cannot collapse a real id to 0.
+    mid = H.native_ptr_address(message) if not isinstance(message, int) else int(message)
+    extra_n = int(extra) if extra is not None else 0
+    return H.should_ignore_injected(mid, extra_n)
 
 
 # mid -> (last_log_monotonic, suppressed_since_last). Touched only on the GUI thread.
@@ -207,6 +213,7 @@ class _InjectedInputFilter(QAbstractNativeEventFilter):
 
 
 _INJECTED_FILTER = None
+_HOTKEY_FILTER = None
 
 
 def install_injected_input_filter(app) -> None:
@@ -217,6 +224,40 @@ def install_injected_input_filter(app) -> None:
     filt = _InjectedInputFilter()
     app.installNativeEventFilter(filt)
     _INJECTED_FILTER = filt
+
+
+class _HotkeyFilter(QAbstractNativeEventFilter):
+    """Ctrl+Space (or the fallback chord) toggles the compact HUD."""
+
+    def __init__(self, host) -> None:
+        super().__init__()
+        self.host = host
+
+    def nativeEventFilter(self, eventType, message):
+        try:
+            if not is_windows_msg_type(eventType):
+                return False, 0
+            from . import hands as H
+
+            mid, wparam, _msg_time, _msg_pt = H.native_message_record(message)
+            if self.host._hotkey.matches(mid, wparam):
+                self.host.toggle_hud()
+                return True, 0
+            if int(mid) == hotkey.WM_HOTKEY and int(wparam) == hotkey.PROMPT_HOTKEY_ID:
+                self.host.toggle_prompt()
+                return True, 0
+        except Exception:
+            return False, 0
+        return False, 0
+
+
+def install_hotkey_filter(app, host) -> None:
+    global _HOTKEY_FILTER
+    if app is None or host is None or _HOTKEY_FILTER is not None:
+        return
+    filt = _HotkeyFilter(host)
+    app.installNativeEventFilter(filt)
+    _HOTKEY_FILTER = filt
 
 
 class _HelloSignal(QObject):
@@ -247,6 +288,16 @@ class InterfaceWindow(QMainWindow):
         self._pending_off_token = ""
         self.killed = False
         self.paused = False
+        self.pause_reason = ""
+        self.compact = False
+        self.mouse_takeover = True
+        self.active_action = ""
+        self._overlay_in_capture = False
+        self.speed = speed.load()
+        self.pending_confirm = None
+        self.prompt_open = False
+        self.prompt_reply = ""
+        self._prompt_rid = ""
         self._hello_nonce = ""
         self.control.approve_each = self.approve_each
         self.control.killed = False
@@ -330,8 +381,59 @@ class InterfaceWindow(QMainWindow):
         self.top_box = _no_focus(QCheckBox("Always on top"))
         self.top_box.toggled.connect(self.set_on_top)
         row.addWidget(self.top_box)
+        self.mouse_box = _no_focus(QCheckBox("Pause on mouse move"))
+        self.mouse_box.setChecked(True)
+        self.mouse_box.toggled.connect(self.set_mouse_takeover)
+        row.addWidget(self.mouse_box)
+        self.compact_btn = _no_focus(QPushButton("Compact HUD"))
+        self.compact_btn.clicked.connect(self.show_compact_hud)
+        row.addWidget(self.compact_btn)
+        self.speed_box = _no_focus(QComboBox())
+        self.speed_box.addItems(["deliberate", "balanced", "fast"])
+        self.speed_box.setCurrentText(self.speed)
+        self.speed_box.currentTextChanged.connect(self.set_speed)
+        row.addWidget(self.speed_box)
         row.addStretch()
         lay.addLayout(row)
+
+        self.confirm_panel = QFrame()
+        self.confirm_panel.setObjectName("Panel")
+        cp = QVBoxLayout(self.confirm_panel)
+        self.confirm_lab = QLabel("")
+        self.confirm_lab.setWordWrap(True)
+        self.confirm_lab.setStyleSheet("font-weight: 700; color: #f5c97a;")
+        cp.addWidget(self.confirm_lab)
+        cr = QHBoxLayout()
+        self.continue_btn = _no_focus(QPushButton("Continue"))
+        self.continue_btn.setObjectName("Approve")
+        self.continue_btn.clicked.connect(lambda: self.answer_confirm(True))
+        self.cancel_confirm_btn = _no_focus(QPushButton("Cancel"))
+        self.cancel_confirm_btn.setObjectName("Deny")
+        self.cancel_confirm_btn.clicked.connect(lambda: self.answer_confirm(False))
+        cr.addWidget(self.continue_btn)
+        cr.addWidget(self.cancel_confirm_btn)
+        cr.addStretch()
+        cp.addLayout(cr)
+        self.confirm_panel.hide()
+        lay.addWidget(self.confirm_panel)
+
+        prompt_row = QHBoxLayout()
+        self.prompt_edit = QLineEdit()
+        self.prompt_edit.setPlaceholderText("Ask Grok Bot…  (Ctrl+D)")
+        self.prompt_edit.returnPressed.connect(self.submit_prompt)
+        self.voice_btn = _no_focus(QPushButton("Mic"))
+        self.voice_btn.clicked.connect(self.start_voice)
+        self.send_btn = _no_focus(QPushButton("Send"))
+        self.send_btn.clicked.connect(self.submit_prompt)
+        prompt_row.addWidget(self.prompt_edit, 1)
+        prompt_row.addWidget(self.voice_btn)
+        prompt_row.addWidget(self.send_btn)
+        lay.addLayout(prompt_row)
+        self.prompt_reply_lab = QLabel("")
+        self.prompt_reply_lab.setObjectName("Dim")
+        self.prompt_reply_lab.setWordWrap(True)
+        self.prompt_reply_lab.hide()
+        lay.addWidget(self.prompt_reply_lab)
 
         self.usage_panel = QWidget()
         self.usage_panel.setObjectName("UsagePanel")
@@ -397,7 +499,9 @@ class InterfaceWindow(QMainWindow):
         info.addWidget(self.bridge_lab)
         hint = QLabel(
             "Closing this window turns access off.\n"
-            "Pause/Break key = KILL from anywhere.\n"
+            "Compact HUD keeps access on while the full window is hidden.\n"
+            "Pause/Break or Esc Esc = KILL from anywhere.\n"
+            "Ctrl+Space toggles the HUD (falls back if that chord is taken).\n"
             "F12 stops typing mid-string.\n"
             "No network listener. No keys stored."
         )
@@ -415,6 +519,11 @@ class InterfaceWindow(QMainWindow):
         self.setCentralWidget(root)
 
         self._shot_path = ""
+        self.hud = hud.build_hud_window(self)
+        self.overlay = overlay.build_overlay_window()
+        self._annotate_seq = -1
+        self._hotkey = hotkey.GlobalHotkey()
+        self._prompt_hotkey_ok = False
         self._tray()
         self._clear_stale()
         self._log_line(time.time(), "interface", "open", "window opened; access follows the switches above")
@@ -450,8 +559,11 @@ class InterfaceWindow(QMainWindow):
         self.tray.setToolTip(APP_TITLE)
         menu = QMenu()
         show = QAction("Show Interface", self)
-        show.triggered.connect(self.bring_up)
+        show.triggered.connect(self.show_full_window)
         menu.addAction(show)
+        compact = QAction("Compact HUD", self)
+        compact.triggered.connect(self.show_compact_hud)
+        menu.addAction(compact)
         self.tray_pause = QAction("Pause", self)
         self.tray_pause.triggered.connect(self.toggle_pause)
         menu.addAction(self.tray_pause)
@@ -463,7 +575,7 @@ class InterfaceWindow(QMainWindow):
         quit_.triggered.connect(self.close)
         menu.addAction(quit_)
         self.tray.setContextMenu(menu)
-        self.tray.activated.connect(lambda *_: self.bring_up())
+        self.tray.activated.connect(lambda *_: self.show_full_window())
         self.tray.show()
         self._tray_menu = menu
 
@@ -471,6 +583,165 @@ class InterfaceWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def show_full_window(self) -> None:
+        self.compact = False
+        if self.hud is not None:
+            self.hud.hide()
+        self.bring_up()
+        self.refresh_state()
+
+    def show_compact_hud(self) -> None:
+        self.compact = True
+        self.hide()
+        self._place_hud()
+        self.hud.show()
+        self.hud.raise_()
+        self.hud.refresh()
+        self.refresh_state()
+
+    def toggle_hud(self) -> None:
+        if self.compact:
+            self.show_full_window()
+        else:
+            self.show_compact_hud()
+
+    def snap_hud(self) -> None:
+        screen = self._primary_screen_rect()
+        geo = self.hud.geometry()
+        self.hud.anchor = hud.nearest_anchor(screen, (geo.x(), geo.y(), geo.width(), geo.height()))
+        self._place_hud()
+
+    def _primary_screen_rect(self) -> tuple[int, int, int, int]:
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return 0, 0, 1920, 1080
+        geo = screen.geometry()
+        return int(geo.x()), int(geo.y()), int(geo.width()), int(geo.height())
+
+    def _place_hud(self) -> None:
+        if self.hud is None:
+            return
+        self.hud.adjustSize()
+        size = (max(self.hud.width(), 420), hud.HUD_HEIGHT)
+        x, y = hud.hud_position(self._primary_screen_rect(), size, self.hud.anchor)
+        self.hud.move(x, y)
+
+    def set_mouse_takeover(self, on: bool) -> None:
+        self.mouse_takeover = bool(on)
+        if hasattr(self, "mouse_box"):
+            self.mouse_box.blockSignals(True)
+            self.mouse_box.setChecked(self.mouse_takeover)
+            self.mouse_box.blockSignals(False)
+
+    def watching_mouse(self) -> bool:
+        executing = (state.home() / "cli.lock").exists()
+        return hooks.should_watch_mouse(
+            enabled=self.mouse_takeover,
+            killed=self.killed,
+            paused=self.paused,
+            approve_each=self.approve_each,
+            executing=executing,
+        )
+
+    def set_speed(self, name: str) -> None:
+        try:
+            self.speed = speed.save(name)
+        except speed.SpeedError:
+            return
+        if hasattr(self, "speed_box"):
+            self.speed_box.blockSignals(True)
+            self.speed_box.setCurrentText(self.speed)
+            self.speed_box.blockSignals(False)
+
+    def answer_confirm(self, continued: bool) -> None:
+        if not self.pending_confirm:
+            return
+        if continued:
+            confirm.decide("continued", "continued by the user")
+        else:
+            confirm.decide("canceled", "canceled by the user")
+        self.pending_confirm = None
+        self.confirm_panel.hide()
+        if self.hud is not None:
+            self.hud.refresh()
+
+    def toggle_prompt(self) -> None:
+        self.prompt_open = not self.prompt_open
+        if self.hud is not None:
+            self.hud.set_prompt_open(self.prompt_open)
+        if self.prompt_open:
+            if self.compact and self.hud is not None:
+                self.hud.prompt_edit.setFocus()
+            else:
+                self.prompt_edit.setFocus()
+
+    def submit_prompt(self) -> None:
+        text = ""
+        if self.compact and self.hud is not None and self.hud.prompt_open:
+            text = self.hud.prompt_edit.text()
+        else:
+            text = self.prompt_edit.text()
+        text = (text or "").strip()
+        if not text:
+            return
+        from .bridge_client import submit_user_prompt
+
+        try:
+            self._prompt_rid = submit_user_prompt(text)
+        except Exception as exc:
+            self.prompt_reply = f"could not send prompt: {exc}"
+            self._show_prompt_reply()
+            return
+        self.prompt_reply = "waiting for Grok Bot…"
+        self._show_prompt_reply()
+        if self.hud is not None:
+            self.hud.prompt_edit.clear()
+        self.prompt_edit.clear()
+        state.log_event("interface", "prompt", text)
+
+    def start_voice(self) -> None:
+        self.prompt_reply = "listening…"
+        self._show_prompt_reply()
+
+        def worker() -> None:
+            try:
+                heard = voice.dictate()
+                self._voice_text = heard
+            except voice.VoiceError as exc:
+                self._voice_text = ""
+                self.prompt_reply = str(exc)
+            except Exception as exc:
+                self._voice_text = ""
+                self.prompt_reply = f"voice input unavailable: {exc}"
+
+        self._voice_text = None
+        threading.Thread(target=worker, name="interface-voice", daemon=True).start()
+
+    def _show_prompt_reply(self) -> None:
+        if self.prompt_reply:
+            self.prompt_reply_lab.setText(self.prompt_reply)
+            self.prompt_reply_lab.show()
+        else:
+            self.prompt_reply_lab.hide()
+        if self.hud is not None:
+            self.hud.refresh()
+
+    def pause_from_mouse(self) -> None:
+        if self.killed or self.paused or not self.mouse_takeover:
+            return
+        if self.pending_confirm:
+            confirm.decide("canceled", "canceled by mouse takeover")
+            self.pending_confirm = None
+        self.pause_reason = "mouse"
+        self.paused = True
+        self.office.paused = True
+        self.office.cancel_all("refused: Interface is paused by the user")
+        self.current = None
+        self._save()
+        state.log_event("interface", "paused", "paused by mouse takeover")
+        if self.tray:
+            self.tray.showMessage(APP_TITLE, "Paused: mouse moved. Resume when you are ready.")
 
     # --- switches ------------------------------------------------------------
 
@@ -485,6 +756,10 @@ class InterfaceWindow(QMainWindow):
         self._epoch += 1
         self._pending_off_token = ""
         self.killed = True
+        self.pause_reason = ""
+        if self.pending_confirm:
+            confirm.decide("canceled", "canceled by KILL")
+            self.pending_confirm = None
         self.office.killed = True
         # Persist ON so a restart cannot resume unattended mode without Hello.
         self._apply_approve_each(True, persist=True)
@@ -503,6 +778,7 @@ class InterfaceWindow(QMainWindow):
     def _rearm_now(self) -> None:
         self.killed = False
         self.paused = False
+        self.pause_reason = ""
         self.office.killed = False
         self.office.paused = False
         self._save()
@@ -511,6 +787,10 @@ class InterfaceWindow(QMainWindow):
     def toggle_pause(self) -> None:
         self.paused = not self.paused
         self.office.paused = self.paused
+        self.pause_reason = "user" if self.paused else ""
+        if self.paused and self.pending_confirm:
+            confirm.decide("canceled", "canceled by Pause")
+            self.pending_confirm = None
         self._save()
         if self.paused:
             # Drop the waiter now. Otherwise the server sits until the 90s
@@ -603,9 +883,13 @@ class InterfaceWindow(QMainWindow):
             self.pipe_lab.show()
         else:
             self.pipe_lab.hide()
+        if self.paused and self.pause_reason == "mouse":
+            self.state_lab.setText("PAUSED · mouse")
         if self.tray:
             self.tray_pause.setText("Resume" if self.paused else "Pause")
             self.tray.setToolTip(f"{APP_TITLE} · {text}")
+        if getattr(self, "hud", None) is not None:
+            self.hud.refresh()
         self.approve_box.blockSignals(True)
         # Keep the box unticked while Hello is pending so the 250 ms refresh
         # cannot re-tick it and the user can see that off is in progress.
@@ -728,13 +1012,37 @@ class InterfaceWindow(QMainWindow):
     # --- timers --------------------------------------------------------------
 
     def heartbeat(self) -> None:
-        hwnd = int(self.winId())
+        hwnd = int(self.hud.winId()) if self.compact and self.hud is not None else int(self.winId())
         self.office.hwnd = hwnd
-        state.Heartbeat(pid=os.getpid(), ts=time.time(), hwnd=hwnd, rect=_hwnd_rect(hwnd)).save()
+        overlay_hwnd = int(self.overlay.native_hwnd()) if self.overlay is not None and self.overlay.isVisible() else 0
+        hud_hwnd = int(self.hud.winId()) if self.hud is not None and self.hud.isVisible() else 0
+        rect_hwnd = int(self.winId()) if not self.compact else hwnd
+        state.Heartbeat(
+            pid=os.getpid(),
+            ts=time.time(),
+            hwnd=hwnd,
+            rect=_hwnd_rect(rect_hwnd),
+            hud_hwnd=hud_hwnd,
+            overlay_hwnd=overlay_hwnd,
+            compact=self.compact,
+            pause_reason=self.pause_reason if self.paused else "",
+            overlay_in_capture=self._overlay_in_capture,
+        ).save()
 
     def check_panic(self) -> None:
         if _pause_key_down() and not self.killed:
             self.kill()
+            return
+        session = hooks.current_hooks()
+        if session is not None:
+            if session.consume_kill() and not self.killed:
+                self.kill()
+                return
+            if session.consume_pause():
+                self.pause_from_mouse()
+            if session.consume_esc() and self.pending_confirm:
+                confirm.decide("canceled", "canceled by Esc")
+                self.pending_confirm = None
 
     def _clear_stale(self) -> None:
         self.office.cancel_all("refused: Interface restarted")
@@ -768,6 +1076,13 @@ class InterfaceWindow(QMainWindow):
         entries, self.log_offset = state.read_log(self.log_offset)
         for e in entries:
             self._log_line(float(e.get("ts") or time.time()), str(e.get("kind")), str(e.get("status")), str(e.get("detail") or ""))
+            status = str(e.get("status") or "")
+            kind = str(e.get("kind") or "")
+            if status in {"asking", "done", "denied", "refused", "error"} and kind not in {"interface", "usage"}:
+                if status == "asking":
+                    self.active_action = str(e.get("detail") or kind)
+                elif status in {"done", "denied", "refused", "error"}:
+                    self.active_action = ""
         queue = [
             item for item in self.office.pending()
             if item.get("nonce") != self._hello_nonce
@@ -776,9 +1091,14 @@ class InterfaceWindow(QMainWindow):
             self.current = None
         if not self.current and queue:
             self.current = queue[0]
-            if self.isMinimized() or not self.isVisible():
-                self.bring_up()
-            QApplication.alert(self, 0)
+            if self.compact:
+                self.hud.show()
+                self.hud.raise_()
+                QApplication.alert(self.hud, 0)
+            else:
+                if self.isMinimized() or not self.isVisible():
+                    self.bring_up()
+                QApplication.alert(self, 0)
         if self.current:
             self.ask_panel.show()
             self.ask_text.setText(str(self.current.get("summary") or self.current.get("kind")))
@@ -803,6 +1123,90 @@ class InterfaceWindow(QMainWindow):
             self.bridge_lab.setText(f"bridge: {len(open_reqs)} request(s) waiting for Grok Bot ({kinds})")
         else:
             self.bridge_lab.setText("bridge: idle")
+        self._poll_overlay()
+        self._poll_confirm()
+        self._poll_prompt()
+        if self.compact and self.hud is not None:
+            self.hud.refresh()
+
+    def _poll_overlay(self) -> None:
+        try:
+            raw = annotate.load_store()
+            store = annotate.prune(raw)
+            if len(store.get("items") or []) != len(raw.get("items") or []):
+                annotate.save_store(store)
+        except Exception:
+            store = {"seq": 0, "monitor": None, "items": []}
+        include = annotate.overlay_capture_requested()
+        if include != self._overlay_in_capture:
+            self._overlay_in_capture = include
+            if self.overlay is not None:
+                self.overlay.set_capture_exclusion(not include)
+        items = list(store.get("items") or [])
+        if self.overlay is None:
+            return
+        pointer = agent_cursor.load()
+        if items or pointer:
+            try:
+                monitors = []
+                virtual = None
+                if sys.platform == "win32":
+                    from .hands import list_monitors, virtual_screen
+
+                    monitors = list_monitors()
+                    virtual = virtual_screen()
+                rect = annotate.overlay_rect(
+                    monitor=store.get("monitor"),
+                    monitors=monitors or None,
+                    virtual=virtual,
+                    shot=state.load_last_shot(),
+                )
+            except Exception:
+                rect = self._primary_screen_rect()
+            self.overlay.cover(*rect)
+            self.overlay.set_items(items)
+            self.overlay.set_agent_cursor(pointer)
+        else:
+            self.overlay.set_items([])
+            self.overlay.set_agent_cursor(None)
+        self._annotate_seq = int(store.get("seq") or 0)
+
+    def _poll_confirm(self) -> None:
+        record = confirm.pending()
+        self.pending_confirm = record
+        if record:
+            extra = ""
+            if record.get("mode") == "countdown":
+                extra = f" ({int(float(record.get('seconds') or 0))}s countdown)"
+            self.confirm_lab.setText(str(record.get("message") or "") + extra)
+            self.confirm_panel.show()
+            if self.compact and self.hud is not None:
+                self.hud.show()
+        else:
+            self.confirm_panel.hide()
+
+    def _poll_prompt(self) -> None:
+        heard = getattr(self, "_voice_text", None)
+        if heard:
+            self._voice_text = None
+            if self.compact and self.hud is not None and self.hud.prompt_open:
+                self.hud.prompt_edit.setText(heard)
+            else:
+                self.prompt_edit.setText(heard)
+            self.prompt_reply = ""
+            self._show_prompt_reply()
+        elif heard == "":
+            self._voice_text = None
+            self._show_prompt_reply()
+        if self._prompt_rid:
+            from .bridge_client import read_reply
+
+            reply = read_reply(self._prompt_rid)
+            if reply is not None:
+                snippet = reply if len(reply) <= 180 else reply[:179] + "…"
+                self.prompt_reply = snippet or "Grok Bot replied."
+                self._prompt_rid = ""
+                self._show_prompt_reply()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
@@ -812,6 +1216,30 @@ class InterfaceWindow(QMainWindow):
         self.office.cancel_all("refused: Interface closed")
         if self._pipe is not None:
             self._pipe.stop()
+        try:
+            self._hotkey.unregister()
+        except Exception:
+            pass
+        if self._prompt_hotkey_ok:
+            try:
+                import ctypes
+
+                ctypes.windll.user32.UnregisterHotKey(int(self.winId()), hotkey.PROMPT_HOTKEY_ID)
+            except Exception:
+                pass
+        if self.pending_confirm:
+            confirm.decide("canceled", "refused: Interface closed")
+        hooks.stop_hooks()
+        if self.hud is not None:
+            self.hud.hide()
+            self.hud.close()
+        if self.overlay is not None:
+            self.overlay.hide()
+            self.overlay.close()
+        try:
+            annotate.apply({"op": "clear"})
+        except Exception:
+            pass
         state.clear_heartbeat()
         state.log_event("interface", "closed", "window closed; access is off")
         if self.tray:
@@ -861,6 +1289,7 @@ def main() -> int:
             ctypes.windll.user32.MessageBoxW(None, str(exc), APP_TITLE, 0x10)
         return 1
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(STYLE)
     app.setFont(QFont("Segoe UI", 10))
     icon = load_app_icon()
@@ -869,4 +1298,21 @@ def main() -> int:
     install_injected_input_filter(app)
     win = InterfaceWindow()
     win.show()
+    try:
+        label = win._hotkey.register(int(win.winId()))
+        state.log_event("interface", "info", f"HUD hotkey {label}")
+    except hotkey.HotkeyError as exc:
+        state.log_event("interface", "error", str(exc))
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            mods, vk, _label = hotkey.parse_hotkey(hotkey.PROMPT_HOTKEY)
+            if ctypes.windll.user32.RegisterHotKey(int(win.winId()), hotkey.PROMPT_HOTKEY_ID, mods | hotkey.MOD_NOREPEAT, vk):
+                win._prompt_hotkey_ok = True
+                state.log_event("interface", "info", "prompt hotkey ctrl+d")
+        except Exception as exc:
+            state.log_event("interface", "error", f"prompt hotkey: {exc}")
+    hooks.install_hooks(watch_mouse=win.watching_mouse)
+    install_hotkey_filter(app, win)
     return app.exec()

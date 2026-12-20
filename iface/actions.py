@@ -108,6 +108,7 @@ def validate(kind: str, args: dict) -> dict:
             a.pop("monitor", None)
         if a.get("window") and a.get("monitor"):
             raise ActionError("use either --window or --monitor, not both")
+        a["include_overlay"] = bool(a.get("include_overlay"))
     a["screen"] = bool(a.get("screen"))
     space = a.get("space")
     if space not in (None, ""):
@@ -214,6 +215,8 @@ def summarize(kind: str, a: dict) -> str:
             size += f", max width {a['max_width']}"
         if a.get("scale"):
             size += f", scale {a['scale']:g}"
+        if a.get("include_overlay"):
+            size += ", with overlay"
         return f"screenshot of {target}{size}"
     if kind == "windows":
         return "list open window titles"
@@ -268,9 +271,16 @@ def points_of(kind: str, a: dict, shot: dict | None) -> list[tuple[int, int]]:
 
 
 def _is_interface_hwnd(hwnd: int, beat: state.Heartbeat) -> bool:
-    """True when hwnd is Interface, a root it owns, or any window in its process."""
+    """True when hwnd is Interface, a root it owns, or any window in its process.
+
+    The click-through annotation overlay belongs to the Interface process but
+    must not count as a hit: mouse events pass through it to the real window.
+    """
     hwnd = int(hwnd or 0)
     if not hwnd:
+        return False
+    overlay = int(getattr(beat, "overlay_hwnd", 0) or 0)
+    if overlay and hwnd == overlay:
         return False
     if beat.hwnd and hwnd == int(beat.hwnd):
         return True
@@ -282,6 +292,8 @@ def _is_interface_hwnd(hwnd: int, beat: state.Heartbeat) -> bool:
         return True
     if beat.hwnd and root == int(beat.hwnd):
         return True
+    if overlay and (root == overlay or hwnd == overlay):
+        return False
     if beat.pid and int(H.window_process_id(root) or H.window_process_id(hwnd) or 0) == int(beat.pid):
         return True
     return False
@@ -457,6 +469,20 @@ def _need_windows() -> None:
         raise ActionError("this action needs Windows")
 
 
+def _wait_overlay_capture(include: bool, timeout: float = 1.2) -> None:
+    """Ask the GUI to include or exclude the overlay from the next capture."""
+    from .annotate import request_overlay_capture
+
+    request_overlay_capture(include)
+    deadline = time.time() + max(0.2, float(timeout))
+    while time.time() < deadline:
+        beat = state.Heartbeat.load()
+        if bool(beat.overlay_in_capture) == bool(include):
+            return
+        time.sleep(0.05)
+    # Capture anyway: exclusion is best-effort on older Windows.
+
+
 def set_dpi_aware() -> str | None:
     """Per-monitor v2, with fallbacks, so capture and input share physical pixels."""
     from .dpi import set_process_dpi_aware
@@ -521,7 +547,14 @@ def run(
             monitor_index = int(chosen["index"])
         mw, sc = a.get("max_width"), a.get("scale")
         size_for = (lambda vw, vh: shot_size(vw, vh, max_width=mw, scale=sc)) if (mw or sc) else None
-        shot = H.capture_screen(region, mark_cursor=not a.get("no_cursor"), size_for=size_for)
+        include_overlay = bool(a.get("include_overlay"))
+        if include_overlay:
+            _wait_overlay_capture(True)
+        try:
+            shot = H.capture_screen(region, mark_cursor=not a.get("no_cursor"), size_for=size_for)
+        finally:
+            if include_overlay:
+                _wait_overlay_capture(False)
         src_path = Path(shot.attachment["path"])
         dest = Path(out) if out else state.home() / "shots" / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -550,31 +583,52 @@ def run(
 
     shot = state.load_last_shot()
     if kind in ("click", "move", "drag", "scroll"):
+        from . import cursor as agent_cursor
+        from . import speed as pace
+
+        timing = pace.timing()
         if screen_points is not None:
             pts = [tuple(point) for point in screen_points]
         else:
             pts = points_of(kind, a, shot)
+
+        def _glide(x: int, y: int, mark: str) -> None:
+            try:
+                start = H.cursor_pos()
+            except Exception:
+                start = (x, y)
+            path = pace.glide_points(start, (x, y), int(timing["move_steps"]))
+            pause = float(timing["move_pause"])
+            for px, py in path:
+                if should_cancel():
+                    return
+                H._set_cursor(px, py)
+                agent_cursor.show(px, py, mark)
+                if pause:
+                    time.sleep(pause)
+
         if kind == "click":
             sx, sy = pts[0]
-            H._set_cursor(sx, sy)
-            time.sleep(0.04)
+            _glide(sx, sy, "click")
+            time.sleep(float(timing["click_pause"]))
             H._click_button(a["button"], a["clicks"], before_down=lambda: _recheck_point(sx, sy))
+            agent_cursor.show(sx, sy, "click")
             return {"done": summarize(kind, a), "screen": [sx, sy]}
         if kind == "move":
-            H._set_cursor(*pts[0])
+            _glide(*pts[0], "move")
             return {"done": summarize(kind, a), "screen": list(pts[0])}
         if kind == "scroll":
             if pts:
-                H._set_cursor(*pts[0])
-                time.sleep(0.03)
+                _glide(*pts[0], "scroll")
+                time.sleep(float(timing["scroll_pause"]))
                 _recheck_point(*pts[0])
             else:
                 _recheck_point(*H.cursor_pos())
             H._mouse_event(H._WHEEL, a["dy"] * 120)
             return {"done": summarize(kind, a)}
         (sx, sy), (sx2, sy2) = pts
-        H._set_cursor(sx, sy)
-        time.sleep(0.04)
+        _glide(sx, sy, "drag")
+        time.sleep(float(timing["click_pause"]))
         _recheck_point(sx, sy)
         H._mouse_event(H._LEFTDOWN)
         released = False
@@ -584,8 +638,10 @@ def run(
                 if should_cancel():
                     return {"done": "drag cancelled by the kill switch"}
                 t = i / steps
-                H._set_cursor(int(sx + (sx2 - sx) * t), int(sy + (sy2 - sy) * t))
-                time.sleep(0.01)
+                nx, ny = int(sx + (sx2 - sx) * t), int(sy + (sy2 - sy) * t)
+                H._set_cursor(nx, ny)
+                agent_cursor.show(nx, ny, "drag")
+                time.sleep(float(timing["drag_pause"]))
             _recheck_point(sx2, sy2)
         except ActionError:
             # Do not drop on the blocked point: go back to the start, then release.
@@ -601,7 +657,10 @@ def run(
         return {"done": summarize(kind, a), "screen": [[sx, sy], [sx2, sy2]]}
 
     if kind == "type":
-        return {"done": H._type_text(a["text"], should_cancel, before_key=lambda: _recheck_focus("type"))}
+        from . import speed as pace
+
+        delay = float(pace.timing()["type_delay"])
+        return {"done": H._type_text(a["text"], should_cancel, before_key=lambda: _recheck_focus("type"), delay=delay)}
     if kind == "paste":
         return {"done": H.paste_text(a["text"], before_key=lambda: _recheck_focus("paste"))}
     if kind == "key":

@@ -9,6 +9,11 @@ Everything lives in one folder for this Windows user:
     log.jsonl            one line per action, append-only
     last_shot.json       geometry of the last screenshot, so x,y map to the screen
     usage.json           optional Grok Bot plan-usage snapshot, written by the CLI
+    annotations.json     on-screen drawings from `interface-cli annotate`
+    overlay_capture.json whether the next screenshot should include the overlay
+    speed.json           deliberate / balanced / fast action pacing
+    confirm.json         pending HUD review from `interface-cli confirm`
+    agent_cursor.json    last agent pointer position for the overlay ripple
     shots\\               screenshots written by `screenshot`
     bridge\\              the Grok Bot (bridge) provider mailbox
 
@@ -202,17 +207,30 @@ class Heartbeat:
     ts: float = 0.0
     hwnd: int = 0
     rect: tuple[int, int, int, int] | None = None  # left, top, right, bottom (physical px)
+    hud_hwnd: int = 0
+    overlay_hwnd: int = 0
+    compact: bool = False
+    pause_reason: str = ""
+    overlay_in_capture: bool = False
 
     @classmethod
     def load(cls) -> "Heartbeat":
         # A forged "approved" field in gui.json is not a grant.
         raw = read_json(home() / "gui.json", {}) or {}
         rect = raw.get("rect")
+        reason = str(raw.get("pause_reason") or "")
+        if reason not in {"", "user", "mouse"}:
+            reason = ""
         return cls(
             pid=int(raw.get("pid") or 0),
             ts=float(raw.get("ts") or 0.0),
             hwnd=int(raw.get("hwnd") or 0),
             rect=tuple(int(v) for v in rect) if isinstance(rect, list) and len(rect) == 4 else None,
+            hud_hwnd=int(raw.get("hud_hwnd") or 0),
+            overlay_hwnd=int(raw.get("overlay_hwnd") or 0),
+            compact=bool(raw.get("compact")),
+            pause_reason=reason,
+            overlay_in_capture=bool(raw.get("overlay_in_capture")),
         )
 
     def save(self) -> None:

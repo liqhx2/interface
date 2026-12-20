@@ -38,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=approvals.APPROVAL_TTL,
         help="seconds to wait for the user's approval (expires after 90 seconds)",
     )
+    p.add_argument(
+        "--speed",
+        choices=("deliberate", "balanced", "fast"),
+        default="",
+        help="pace pointer moves, clicks, and typing for this call",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="window, pause, kill, and approve-each state")
@@ -68,6 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="save the image exactly N px wide (capped at the physical width), aspect kept")
     sh.add_argument("--scale", type=float, default=0.0, metavar="F",
                     help="F times the default size (default long edge 1280; 0.8 -> 1024x576 on 16:9)")
+    sh.add_argument("--include-overlay", action="store_true",
+                    help="include annotate drawings (excluded from screenshots by default)")
 
     sub.add_parser("windows", help="list visible window titles")
 
@@ -118,6 +126,45 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--regex", action="store_true", help="patterns are regular expressions (case-insensitive)")
     w.add_argument("--exact", action="store_true", help="match the whole string, not a substring")
 
+    an = sub.add_parser("annotate", help="draw click-through overlays; never clicks or types")
+    ans = an.add_subparsers(dest="annotate_cmd", required=True)
+
+    def annotate_style(sp, *, points=("x", "y"), text=False, radius=False):
+        xy(sp, points)
+        sp.add_argument("--color", default="", help="name or #RRGGBB")
+        sp.add_argument("--ttl", type=float, default=0.0, help="seconds until the drawing fades (0 = stay)")
+        sp.add_argument("--id", default="", help="reuse an id to move or restyle that drawing")
+        sp.add_argument("--monitor", default="", help="cover one monitor: 1 is the leftmost, or 'primary'")
+        if radius:
+            sp.add_argument("--radius", type=float, default=28, help="circle radius in the same coordinate space")
+        if text:
+            sp.add_argument("--text", required=True, help="callout text")
+
+    annotate_style(ans.add_parser("circle", help="ring around x y"), radius=True)
+    annotate_style(ans.add_parser("ring", help="alias of circle"), radius=True)
+    annotate_style(ans.add_parser("rect", help="box from x y to x2 y2"), points=("x", "y", "x2", "y2"))
+    annotate_style(ans.add_parser("box", help="alias of rect"), points=("x", "y", "x2", "y2"))
+    annotate_style(ans.add_parser("arrow", help="arrow from x y to x2 y2"), points=("x", "y", "x2", "y2"))
+    annotate_style(ans.add_parser("point", help="ripple at x y"))
+    annotate_style(ans.add_parser("ripple", help="alias of point"))
+    annotate_style(ans.add_parser("label", help="floating text at x y"), text=True)
+    annotate_style(ans.add_parser("callout", help="alias of label"), text=True)
+    rm = ans.add_parser("remove", help="remove one annotation by id")
+    rm.add_argument("--id", required=True)
+    ans.add_parser("clear", help="remove every annotation")
+
+    bt = sub.add_parser("batch", help="run a JSON array of steps in one call")
+    src = bt.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file", help="JSON file with an array of steps")
+    src.add_argument("--stdin", action="store_true", help="read the JSON array from stdin")
+    src.add_argument("--steps", help="inline JSON array of steps")
+
+    cf = sub.add_parser("confirm", help="pause for a human review; never clicks or types")
+    cf.add_argument("--message", required=True, help="text shown on the HUD and main window")
+    cf.add_argument("--seconds", type=float, default=0.0, help="countdown length, or wait timeout (0 = no timeout)")
+    cf.add_argument("--mode", choices=("wait", "countdown"), default="wait",
+                    help="wait: Continue/Cancel; countdown: auto-continue unless canceled")
+
     b = sub.add_parser("bridge", help="the Grok Bot (bridge) provider mailbox")
     bs = b.add_subparsers(dest="bridge_cmd", required=True)
     bs.add_parser("list", help="open requests")
@@ -138,7 +185,8 @@ def action_args(ns: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     cmd = ns.cmd
     if cmd == "screenshot":
         return cmd, {"window": ns.window, "monitor": ns.monitor, "no_cursor": ns.no_cursor,
-                     "controls": ns.controls, "max_width": ns.max_width, "scale": ns.scale}
+                     "controls": ns.controls, "max_width": ns.max_width, "scale": ns.scale,
+                     "include_overlay": ns.include_overlay}
     if cmd == "windows":
         return cmd, {}
     if cmd == "click":
@@ -390,9 +438,176 @@ def cmd_status(_ns) -> int:
             "ready": state.gate(c, b) is None,
             "home": str(state.home()),
             "last_shot": state.load_last_shot(),
+            "pause_reason": b.pause_reason if c.paused else "",
+            "compact": bool(b.compact),
+            "speed": __import__("iface.speed", fromlist=["current"]).current(),
         },
         EXIT_OK,
     )
+
+
+def cmd_annotate(ns: argparse.Namespace) -> int:
+    """Draw or clear click-through overlays. Read-only: no approval, no input."""
+    from .annotate import AnnotateError, apply, summarize, validate
+
+    why = state.gate(state.Control.load(), state.Heartbeat.load())
+    if why:
+        return _emit({"ok": False, "refused": why}, EXIT_REFUSED)
+    raw: dict[str, Any] = {}
+    cmd = ns.annotate_cmd
+    if cmd not in {"clear", "remove"}:
+        raw = {
+            "x": ns.x,
+            "y": ns.y,
+            "screen": ns.screen,
+            "space": ns.space,
+            "color": ns.color,
+            "ttl": ns.ttl,
+            "id": ns.id,
+            "monitor": ns.monitor,
+        }
+        if hasattr(ns, "x2"):
+            raw["x2"], raw["y2"] = ns.x2, ns.y2
+        if hasattr(ns, "radius"):
+            raw["radius"] = ns.radius
+        if hasattr(ns, "text"):
+            raw["text"] = ns.text
+    elif cmd == "remove":
+        raw = {"id": ns.id}
+    try:
+        command = validate(cmd, raw)
+        if command.get("op") == "upsert" and not command.get("screen"):
+            shot = state.load_last_shot()
+        else:
+            shot = state.load_last_shot()
+        store = apply(command, shot=shot)
+    except (AnnotateError, actions.ActionError) as exc:
+        state.log_event("annotate", "error", str(exc), raw)
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+    detail = summarize(command)
+    state.log_event("annotate", "done", detail, raw)
+    return _emit(
+        {
+            "ok": True,
+            "done": detail,
+            "id": command.get("id"),
+            "count": len(store.get("items") or []),
+        },
+        EXIT_OK,
+    )
+
+
+def _read_batch_steps(ns: argparse.Namespace) -> list:
+    from .batch import BatchError, parse_steps
+
+    if getattr(ns, "file", None):
+        with open(ns.file, encoding="utf-8-sig") as fh:
+            raw = fh.read()
+    elif getattr(ns, "stdin", False):
+        raw = sys.stdin.read()
+    else:
+        raw = ns.steps
+    try:
+        return parse_steps(raw)
+    except BatchError:
+        raise
+
+
+def cmd_batch(ns: argparse.Namespace) -> int:
+    """Run several steps after one approval. Stops on the first failure."""
+    from .batch import BatchError, BatchStopped, collect_points, public_steps, run_batch, summarize
+
+    try:
+        steps = _read_batch_steps(ns)
+    except (BatchError, OSError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+    why = _window_open()
+    if why:
+        return _emit({"ok": False, "refused": why, "completed": 0, "results": [], "stopped": True}, EXIT_REFUSED)
+    shot = state.load_last_shot()
+    try:
+        points = collect_points(steps, shot)
+        for step in steps:
+            if step["kind"] in {"click", "move", "drag", "scroll", "type", "key", "focus"}:
+                actions.guard_self(step["kind"], actions.points_of(step["kind"], step, shot), state.Heartbeat.load(), actions.foreground_hwnd())
+    except actions.ActionError as exc:
+        refused = str(exc).startswith("refused")
+        return _emit({"ok": False, "error": str(exc), "completed": 0, "results": [], "stopped": True}, EXIT_REFUSED if refused else EXIT_ERR)
+    from . import speed as pace
+
+    pace.set_override(getattr(ns, "speed", "") or None)
+    summary = summarize(steps)
+    args = {"steps": public_steps(steps), "speed": getattr(ns, "speed", "") or ""}
+    state.log_event("batch", "asking", summary, args)
+    approved, note = approvals.request("batch", args, summary, ns.approve_timeout, screen=points, out="")
+    if not approved:
+        state.log_event("batch", "denied", note, args)
+        return _emit(
+            {
+                "ok": False,
+                "refused": note if str(note).startswith("refused") else f"denied by the user: {note}",
+                "completed": 0,
+                "results": [],
+                "stopped": True,
+                "reason": note,
+            },
+            EXIT_REFUSED,
+        )
+    why = _window_open()
+    if why:
+        return _emit({"ok": False, "refused": why, "completed": 0, "results": [], "stopped": True}, EXIT_REFUSED)
+    try:
+        try:
+            with _Lock():
+                result = run_batch(steps, should_cancel=_cancel_check())
+        except BatchStopped as exc:
+            state.log_event("batch", "refused" if exc.code == 2 else "error", exc.reason, args)
+            payload = {
+                "ok": False,
+                "stopped": True,
+                "reason": exc.reason,
+                "index": exc.index,
+                "completed": len(exc.results),
+                "results": exc.results,
+            }
+            if exc.code == 3:
+                payload["error"] = "timeout"
+                return _emit(payload, EXIT_TIMEOUT)
+            if exc.code == 1:
+                payload["error"] = exc.reason
+                return _emit(payload, EXIT_ERR)
+            payload["refused"] = exc.reason
+            return _emit(payload, EXIT_REFUSED)
+        state.log_event("batch", "done", summary, args)
+        return _emit(result, EXIT_OK)
+    finally:
+        pace.set_override(None)
+
+
+def cmd_confirm(ns: argparse.Namespace) -> int:
+    """Show a review banner and wait. Does not click, type, or skip approve-each."""
+    from .confirm import ConfirmCanceled, ConfirmError, start, validate, wait_for_decision
+
+    try:
+        spec = validate(ns.message, ns.seconds, ns.mode)
+    except ConfirmError as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+    why = state.gate(state.Control.load(), state.Heartbeat.load())
+    if why:
+        return _emit({"ok": False, "refused": why}, EXIT_REFUSED)
+    record = start(spec)
+    state.log_event("confirm", "asking", spec["message"], spec)
+
+    def stop() -> str | None:
+        return state.gate(state.Control.load(), state.Heartbeat.load())
+
+    try:
+        decided = wait_for_decision(record, should_stop=stop)
+    except ConfirmCanceled as exc:
+        state.log_event("confirm", "denied", exc.reason, spec)
+        return _emit({"ok": False, "refused": exc.reason, "canceled": True, "id": record["id"]}, EXIT_REFUSED)
+    state.log_event("confirm", "done", spec["message"], spec)
+    return _emit({"ok": True, "done": "continued", "id": decided.get("id"), "message": spec["message"]}, EXIT_OK)
 
 
 def cmd_bridge(ns: argparse.Namespace) -> int:
@@ -457,7 +672,19 @@ def _main(argv: list[str] | None) -> int:
         return cmd_bridge(ns)
     if ns.cmd == "wait":
         return cmd_wait(ns)
-    return cmd_action(ns)
+    if ns.cmd == "annotate":
+        return cmd_annotate(ns)
+    if ns.cmd == "batch":
+        return cmd_batch(ns)
+    if ns.cmd == "confirm":
+        return cmd_confirm(ns)
+    from . import speed as pace
+
+    pace.set_override(getattr(ns, "speed", "") or None)
+    try:
+        return cmd_action(ns)
+    finally:
+        pace.set_override(None)
 
 
 if __name__ == "__main__":
