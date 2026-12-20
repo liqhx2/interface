@@ -2647,10 +2647,36 @@ def is_current_retrieved_message(
         return False
 
 
+def native_ptr_address(message) -> int:
+    """Integer address of a Qt nativeEvent ``message`` pointer.
+
+    Never use ``message or 0``. PySide6 6.12 ``shiboken6.VoidPtr`` can be
+    falsy, or raise on ``bool()`` when the pointer has no size, even when
+    the address is a valid non-zero ``MSG*``. ``int(message)`` still works.
+    """
+    if message is None:
+        return 0
+    if isinstance(message, bool):
+        return int(message)
+    if isinstance(message, int):
+        return message
+    try:
+        return int(message)
+    except Exception:
+        pass
+    value = getattr(message, "value", None)
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except Exception:
+        return 0
+
+
 def native_message_record(message) -> tuple[int, int, int, tuple[int, int]]:
     """Read MSG.message, wParam, time, and pt from a native event pointer."""
-    addr = int(message or 0)
-    if not addr:
+    addr = native_ptr_address(message)
+    if addr == 0:
         return 0, 0, 0, (0, 0)
     msg = ctypes.cast(addr, ctypes.POINTER(_MSG)).contents
     return (

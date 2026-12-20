@@ -542,7 +542,48 @@ def test_native_message_id_reads_msg_pointer():
     assert H.native_message_record(ctypes.addressof(msg)) == (0x0201, 0x000A0003, 12345, (-80, 240))
     assert H.pointer_id_from_wparam(0x000A0003) == 3
     assert H.native_message_id(0) == 0
+    assert H.native_message_id(None) == 0
     assert H.unpack_message_pos(0x000A0003) == (3, 10)
+
+
+class _FalsyNativePtr:
+    """Stand-in for PySide6 6.12 VoidPtr: falsy, but a real non-zero address."""
+
+    def __init__(self, addr: int) -> None:
+        self._addr = int(addr)
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __int__(self) -> int:
+        return self._addr
+
+
+def test_native_ptr_address_does_not_use_truthiness():
+    from iface import hands as H
+
+    msg = H._MSG()
+    msg.message = 0x0312  # WM_HOTKEY
+    msg.wParam = 0x1FCE
+    msg.time = 7
+    msg.pt.x, msg.pt.y = 3, 4
+    addr = ctypes.addressof(msg)
+    falsy = _FalsyNativePtr(addr)
+    assert bool(falsy) is False
+    assert (falsy or 0) == 0  # the old conversion dropped the pointer
+    assert H.native_ptr_address(falsy) == addr
+    assert H.native_message_record(falsy) == (0x0312, 0x1FCE, 7, (3, 4))
+    assert H.native_message_record(ctypes.c_void_p(addr))[0] == 0x0312
+    try:
+        from shiboken6 import VoidPtr
+    except Exception:
+        VoidPtr = None
+    if VoidPtr is not None:
+        bare = VoidPtr(addr)  # size unset: bool() raises on 6.12
+        assert H.native_ptr_address(bare) == addr
+        assert H.native_message_id(bare) == 0x0312
+        sized = VoidPtr(addr, ctypes.sizeof(msg))
+        assert H.native_message_record(sized)[0] == 0x0312
     # Negative coordinates (a second monitor) are signed 16-bit words.
     packed = (ctypes.c_uint32((-200 & 0xFFFF) << 16 | (-100 & 0xFFFF))).value
     assert H.unpack_message_pos(packed) == (-100, -200)
@@ -815,8 +856,38 @@ def test_Q9_fixed_generic_msg_is_eaten_when_current(monkeypatch, tmp_path):
     filt = gui._InjectedInputFilter()
     assert filt.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg)) == (True, 0)
     assert filt.nativeEventFilter(b"windows_dispatcher_MSG", ctypes.addressof(msg)) == (True, 0)
+    assert filt.nativeEventFilter(b"windows_generic_MSG", _FalsyNativePtr(ctypes.addressof(msg))) == (True, 0)
     entries, _ = state.read_log()
     assert any("ignored tagged injected input (0x0201)" in e.get("detail", "") for e in entries)
+
+
+def test_hotkey_filter_reads_falsy_voidptr(monkeypatch):
+    pytest.importorskip("PySide6")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from iface import gui, hands as H, hotkey
+
+    seen = []
+
+    class Host:
+        def __init__(self) -> None:
+            self._hotkey = hotkey.GlobalHotkey()
+            self._hotkey.label = "ctrl+space"
+
+        def toggle_hud(self) -> None:
+            seen.append("hud")
+
+        def toggle_prompt(self) -> None:
+            seen.append("prompt")
+
+    host = Host()
+    filt = gui._HotkeyFilter(host)
+    msg = H._MSG()
+    msg.message = hotkey.WM_HOTKEY
+    msg.wParam = hotkey.HOTKEY_ID
+    assert filt.nativeEventFilter(b"windows_generic_MSG", _FalsyNativePtr(ctypes.addressof(msg))) == (True, 0)
+    msg.wParam = hotkey.PROMPT_HOTKEY_ID
+    assert filt.nativeEventFilter(b"windows_generic_MSG", _FalsyNativePtr(ctypes.addressof(msg))) == (True, 0)
+    assert seen == ["hud", "prompt"]
 
 
 def test_generic_msg_not_eaten_when_time_or_pos_is_stale(monkeypatch, tmp_path):

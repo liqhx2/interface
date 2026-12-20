@@ -135,7 +135,12 @@ class GlobalHotkey:
         self.registered = False
 
     def matches(self, message: int, wparam: int) -> bool:
-        return int(message) == WM_HOTKEY and int(wparam) == HOTKEY_ID
+        try:
+            mid = int(message)
+            wp = int(wparam)
+        except Exception:
+            return False
+        return mid == WM_HOTKEY and wp == HOTKEY_ID
 
 
 def register_with_fallback(

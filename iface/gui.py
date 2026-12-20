@@ -149,7 +149,11 @@ def should_eat_native_input(
         return False
     from . import hands as H
 
-    return H.should_ignore_injected(int(message or 0), int(extra or 0))
+    # ``message`` here is a WM_* id, not a Qt pointer. Still avoid truthiness
+    # so a VoidPtr-like object cannot collapse a real id to 0.
+    mid = H.native_ptr_address(message) if not isinstance(message, int) else int(message)
+    extra_n = int(extra) if extra is not None else 0
+    return H.should_ignore_injected(mid, extra_n)
 
 
 # mid -> (last_log_monotonic, suppressed_since_last). Touched only on the GUI thread.
