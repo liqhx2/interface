@@ -232,6 +232,51 @@ def agent_executing(lock_exists: bool) -> bool:
 _HOOKS = None
 
 
+def bind_hook_apis(user32, kernel32, hook_proc_type) -> None:
+    """Declare 64-bit-safe prototypes for the low-level hook APIs.
+
+    ctypes defaults ``restype`` to 32-bit ``c_int``. On Win64 that truncates
+    ``HMODULE`` / ``HHOOK`` and ``SetWindowsHookExW`` then fails with a null
+    handle. ``CallNextHookEx`` also needs pointer-sized ``WPARAM`` / ``LPARAM``.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    user32.SetWindowsHookExW.argtypes = [
+        ctypes.c_int,
+        hook_proc_type,
+        wintypes.HINSTANCE,
+        wintypes.DWORD,
+    ]
+    user32.SetWindowsHookExW.restype = wintypes.HHOOK
+    user32.CallNextHookEx.argtypes = [
+        wintypes.HHOOK,
+        ctypes.c_int,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+
+
+def hook_module_handle(kernel32):
+    """Return the process ``HMODULE``, or 0 if the handle cannot be read."""
+    try:
+        module = kernel32.GetModuleHandleW(None)
+    except Exception:
+        return 0
+    if module is None:
+        return 0
+    try:
+        value = int(module)
+    except Exception:
+        return 0
+    return value if value else 0
+
+
 class HookSession:
     """Low-level keyboard and mouse hooks. No-op off Windows."""
 
@@ -288,6 +333,7 @@ class HookSession:
             ]
 
         CMPFUNC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        bind_hook_apis(user32, kernel32, CMPFUNC)
 
         def keyboard(ncode, wparam, lparam):
             try:
@@ -345,11 +391,13 @@ class HookSession:
 
         self._kb_proc = CMPFUNC(keyboard)
         self._ms_proc = CMPFUNC(mouse)
-        module = kernel32.GetModuleHandleW(None)
-        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        module = hook_module_handle(kernel32)
         self._kb = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, module, 0)
         self._ms = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_proc, module, 0)
-        return bool(self._kb) and bool(self._ms)
+        if not self._kb or not self._ms:
+            self.stop()
+            return False
+        return True
 
     def consume_kill(self) -> bool:
         pending = self.pending_kill
@@ -383,6 +431,9 @@ class HookSession:
         import ctypes
 
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        proc_type = type(self._kb_proc) if self._kb_proc is not None else ctypes.c_void_p
+        bind_hook_apis(user32, kernel32, proc_type)
         if self._kb:
             user32.UnhookWindowsHookEx(self._kb)
             self._kb = None
@@ -393,14 +444,19 @@ class HookSession:
         self._ms_proc = None
 
 
-def install_hooks(**kwargs) -> HookSession:
-    """Install once. Safe to call on Linux: start() returns False."""
+def install_hooks(**kwargs):
+    """Install once. Returns the session, or False if Windows hooks did not start.
+
+    Safe to call on Linux: ``start()`` returns False.
+    """
     global _HOOKS
     if _HOOKS is not None:
         return _HOOKS
     session = HookSession(**kwargs)
-    session.start()
+    started = session.start()
     _HOOKS = session
+    if not started:
+        return False
     return session
 
 

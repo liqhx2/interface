@@ -1633,7 +1633,14 @@ def main() -> int:
         except Exception as exc:
             state.log_event("interface", "error", f"prompt hotkey: {exc}")
     ptt = settings.load_settings().get("ptt_hotkey") or hotkey.DEFAULT_PTT
-    hooks.install_hooks(watch_mouse=win.watching_mouse, ptt_hotkey=ptt)
-    state.log_event("interface", "info", f"push-to-talk {ptt}")
+    hooked = hooks.install_hooks(watch_mouse=win.watching_mouse, ptt_hotkey=ptt)
+    if hooked is False:
+        state.log_event(
+            "interface",
+            "warning",
+            "low-level keyboard/mouse hooks did not start; Esc-Esc, mouse takeover, and push-to-talk are inactive",
+        )
+    else:
+        state.log_event("interface", "info", f"push-to-talk {ptt}")
     install_hotkey_filter(app, win)
     return app.exec()
