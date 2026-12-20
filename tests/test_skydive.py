@@ -89,6 +89,71 @@ def test_hotkey_parse_and_fallback_when_taken():
 # --- Esc Esc and mouse takeover ---------------------------------------------
 
 
+def test_hook_ctypes_signatures_are_64bit_safe():
+    import ctypes
+    from ctypes import wintypes
+
+    from iface.hooks import bind_hook_apis, hook_module_handle
+
+    class Fn:
+        argtypes = None
+        restype = None
+
+    class Dll:
+        def __init__(self, *names):
+            for name in names:
+                setattr(self, name, Fn())
+
+    user32 = Dll("SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx")
+    kernel32 = Dll("GetModuleHandleW")
+    factory = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+    proc = factory(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    bind_hook_apis(user32, kernel32, proc)
+
+    assert kernel32.GetModuleHandleW.argtypes == [wintypes.LPCWSTR]
+    assert kernel32.GetModuleHandleW.restype is wintypes.HMODULE
+    assert user32.SetWindowsHookExW.argtypes == [
+        ctypes.c_int,
+        proc,
+        wintypes.HINSTANCE,
+        wintypes.DWORD,
+    ]
+    assert user32.SetWindowsHookExW.restype is wintypes.HHOOK
+    assert user32.CallNextHookEx.argtypes == [
+        wintypes.HHOOK,
+        ctypes.c_int,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    assert user32.CallNextHookEx.restype is ctypes.c_ssize_t
+    assert user32.UnhookWindowsHookEx.argtypes == [wintypes.HHOOK]
+    assert user32.UnhookWindowsHookEx.restype is wintypes.BOOL
+    assert ctypes.sizeof(wintypes.HMODULE) == ctypes.sizeof(ctypes.c_void_p)
+    assert ctypes.sizeof(wintypes.HHOOK) == ctypes.sizeof(ctypes.c_void_p)
+    assert ctypes.sizeof(ctypes.c_ssize_t) == ctypes.sizeof(ctypes.c_void_p)
+
+    class Kernel:
+        def GetModuleHandleW(self, _name):
+            return 0x7FF629D50000
+
+    assert hook_module_handle(Kernel()) == 0x7FF629D50000
+
+    hooks_src = (ROOT / "iface" / "hooks.py").read_text(encoding="utf-8")
+    gui_src = (ROOT / "iface" / "gui.py").read_text(encoding="utf-8")
+    assert "bind_hook_apis" in hooks_src
+    assert "GetModuleHandleW" not in gui_src
+    assert "install_hooks" in gui_src and "hooked is False" in gui_src
+    iface = ROOT / "iface"
+    for path in iface.glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if path.name == "hooks.py":
+            continue
+        assert "SetWindowsHookExW" not in text
+        assert "CallNextHookEx" not in text
+        assert "UnhookWindowsHookEx" not in text
+        assert "GetModuleHandleW" not in text
+
+
 def test_double_esc_kills_only_inside_the_window():
     from iface.hooks import DoubleEscDetector
 

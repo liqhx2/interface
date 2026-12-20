@@ -19,11 +19,14 @@ from .dpi import set_process_dpi_aware
 set_process_dpi_aware()  # before Qt loads, so capture and clicks share physical pixels
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
+
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -38,7 +41,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, annotate, confirm, cursor as agent_cursor, hello, hooks, hotkey, hud, overlay, prefs, speed, state, usage, voice
+from . import (
+    __version__,
+    annotate,
+    confirm,
+    cursor as agent_cursor,
+    direct_agent,
+    hello,
+    hooks,
+    hotkey,
+    hud,
+    overlay,
+    prefs,
+    settings,
+    speed,
+    state,
+    usage,
+    voice,
+)
 from .approvals import ApprovalOffice, PipeServer
 from .identity import APP_USER_MODEL_ID, acquire_single_instance, windows_mutex
 
@@ -298,6 +318,18 @@ class InterfaceWindow(QMainWindow):
         self.prompt_open = False
         self.prompt_reply = ""
         self._prompt_rid = ""
+        loaded_settings = settings.load_settings()
+        self.routing = loaded_settings.get("routing") or "bridge"
+        self.voice_phase = ""
+        self.voice_seconds = 0.0
+        self.voice_level = 0.0
+        self.heard_text = ""
+        self._direct_status = ""
+        self._direct_reply = None
+        self._direct_error = ""
+        self._direct_cancel = False
+        self._ptt_busy = False
+        self._heard_until = 0.0
         self._hello_nonce = ""
         self.control.approve_each = self.approve_each
         self.control.killed = False
@@ -388,6 +420,14 @@ class InterfaceWindow(QMainWindow):
         self.compact_btn = _no_focus(QPushButton("Compact HUD"))
         self.compact_btn.clicked.connect(self.show_compact_hud)
         row.addWidget(self.compact_btn)
+        self.settings_btn = _no_focus(QPushButton("Settings"))
+        self.settings_btn.clicked.connect(self.open_settings)
+        row.addWidget(self.settings_btn)
+        self.routing_box = _no_focus(QComboBox())
+        self.routing_box.addItems(["bridge", "direct"])
+        self.routing_box.setCurrentText(self.routing)
+        self.routing_box.currentTextChanged.connect(self.set_routing)
+        row.addWidget(self.routing_box)
         self.speed_box = _no_focus(QComboBox())
         self.speed_box.addItems(["deliberate", "balanced", "fast"])
         self.speed_box.setCurrentText(self.speed)
@@ -503,7 +543,8 @@ class InterfaceWindow(QMainWindow):
             "Pause/Break or Esc Esc = KILL from anywhere.\n"
             "Ctrl+Space toggles the HUD (falls back if that chord is taken).\n"
             "F12 stops typing mid-string.\n"
-            "No network listener. No keys stored."
+            "Hold the push-to-talk key to speak. Settings chooses Bridge or Direct API.\n"
+            "No network listener. A Direct API key is stored with Windows DPAPI."
         )
         hint.setObjectName("Dim")
         info.addWidget(hint)
@@ -623,7 +664,7 @@ class InterfaceWindow(QMainWindow):
         if self.hud is None:
             return
         self.hud.adjustSize()
-        size = (max(self.hud.width(), 420), hud.HUD_HEIGHT)
+        size = (max(self.hud.width(), 500), hud.HUD_HEIGHT)
         x, y = hud.hud_position(self._primary_screen_rect(), size, self.hud.anchor)
         self.hud.move(x, y)
 
@@ -682,23 +723,58 @@ class InterfaceWindow(QMainWindow):
             text = self.hud.prompt_edit.text()
         else:
             text = self.prompt_edit.text()
+        self.submit_prompt_text(text)
+
+    def submit_prompt_text(self, text: str) -> None:
         text = (text or "").strip()
         if not text:
             return
-        from .bridge_client import submit_user_prompt
+        if self.routing == "direct":
+            self._start_direct(text)
+        else:
+            from .bridge_client import submit_user_prompt
 
-        try:
-            self._prompt_rid = submit_user_prompt(text)
-        except Exception as exc:
-            self.prompt_reply = f"could not send prompt: {exc}"
+            try:
+                self._prompt_rid = submit_user_prompt(text)
+            except Exception as exc:
+                self.prompt_reply = f"could not send prompt: {exc}"
+                self._show_prompt_reply()
+                return
+            self.prompt_reply = "waiting for Grok Bot…"
             self._show_prompt_reply()
-            return
-        self.prompt_reply = "waiting for Grok Bot…"
-        self._show_prompt_reply()
         if self.hud is not None:
             self.hud.prompt_edit.clear()
         self.prompt_edit.clear()
         state.log_event("interface", "prompt", text)
+
+    def set_routing(self, name: str) -> None:
+        mode = settings.normalize_routing(name)
+        self.routing = mode
+        try:
+            settings.save_settings(routing=mode)
+        except Exception:
+            pass
+        if hasattr(self, "routing_box"):
+            self.routing_box.blockSignals(True)
+            self.routing_box.setCurrentText(self.routing)
+            self.routing_box.blockSignals(False)
+        if self.hud is not None:
+            self.hud.refresh()
+
+    def toggle_routing(self) -> None:
+        self.set_routing("direct" if self.routing != "direct" else "bridge")
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(self)
+        dlg.exec()
+        loaded = settings.load_settings()
+        self.set_routing(loaded.get("routing") or "bridge")
+        session = hooks.current_hooks()
+        if session is not None:
+            try:
+                session.set_ptt_hotkey(loaded.get("ptt_hotkey") or hotkey.DEFAULT_PTT)
+            except Exception:
+                pass
 
     def start_voice(self) -> None:
         self.prompt_reply = "listening…"
@@ -718,6 +794,84 @@ class InterfaceWindow(QMainWindow):
         self._voice_text = None
         threading.Thread(target=worker, name="interface-voice", daemon=True).start()
 
+    def ptt_start(self) -> None:
+        if self.killed or self._ptt_busy or self.voice_phase:
+            return
+        if not self.compact:
+            self.show_compact_hud()
+        elif self.hud is not None:
+            self.hud.show()
+            self.hud.raise_()
+        try:
+            voice.start_recording()
+        except Exception as exc:
+            self.voice_phase = ""
+            self.prompt_reply = f"voice input unavailable: {exc}"
+            self._show_prompt_reply()
+            return
+        self.voice_phase = "listening"
+        self.voice_seconds = 0.0
+        self.voice_level = 0.0
+        self.heard_text = ""
+        self.prompt_reply = "LISTENING..."
+        self._show_prompt_reply()
+
+    def ptt_stop(self) -> None:
+        if self.voice_phase != "listening":
+            return
+        self.voice_phase = "transcribing"
+        self.prompt_reply = "TRANSCRIBING..."
+        self._ptt_busy = True
+        self._show_prompt_reply()
+
+        def worker() -> None:
+            try:
+                heard = voice.stop_recording_and_transcribe()
+                self._ptt_text = heard
+            except voice.VoiceError as exc:
+                self._ptt_text = ""
+                self.prompt_reply = str(exc)
+            except Exception as exc:
+                self._ptt_text = ""
+                self.prompt_reply = f"voice input unavailable: {exc}"
+
+        self._ptt_text = None
+        threading.Thread(target=worker, name="interface-ptt", daemon=True).start()
+
+    def ptt_cancel(self) -> None:
+        voice.cancel_recording()
+        self.voice_phase = ""
+        self._ptt_busy = False
+        self._ptt_text = None
+        if self.prompt_reply in {"LISTENING...", "TRANSCRIBING..."}:
+            self.prompt_reply = ""
+        self._show_prompt_reply()
+
+    def _start_direct(self, text: str) -> None:
+        self._direct_cancel = False
+        self._direct_reply = None
+        self._direct_error = ""
+        self._direct_status = "Direct API…"
+        self.prompt_reply = "Direct API…"
+        self._show_prompt_reply()
+
+        def on_status(msg: str) -> None:
+            self._direct_status = str(msg or "")
+
+        def worker() -> None:
+            try:
+                reply = direct_agent.run_prompt(
+                    text,
+                    should_cancel=lambda: self._direct_cancel or self.killed or self.paused,
+                    on_status=on_status,
+                )
+                self._direct_reply = reply
+            except Exception as exc:
+                self._direct_error = settings.redact(str(exc))
+                self._direct_reply = ""
+
+        threading.Thread(target=worker, name="interface-direct", daemon=True).start()
+
     def _show_prompt_reply(self) -> None:
         if self.prompt_reply:
             self.prompt_reply_lab.setText(self.prompt_reply)
@@ -735,6 +889,8 @@ class InterfaceWindow(QMainWindow):
             self.pending_confirm = None
         self.pause_reason = "mouse"
         self.paused = True
+        self._direct_cancel = True
+        self.ptt_cancel()
         self.office.paused = True
         self.office.cancel_all("refused: Interface is paused by the user")
         self.current = None
@@ -765,6 +921,8 @@ class InterfaceWindow(QMainWindow):
         self._apply_approve_each(True, persist=True)
         self.office.cancel_all("refused: killed")
         self.current = None
+        self._direct_cancel = True
+        self.ptt_cancel()
         state.log_event("interface", "killed", "kill switch pressed")
         if self.tray:
             self.tray.showMessage(APP_TITLE, "Killed. Grok Bot has no access until you re-arm.")
@@ -797,6 +955,8 @@ class InterfaceWindow(QMainWindow):
             # expiry and then writes to a CLI that already closed.
             self.office.cancel_all("refused: Interface is paused by the user")
             self.current = None
+            self._direct_cancel = True
+            self.ptt_cancel()
         state.log_event("interface", "paused" if self.paused else "resumed", "")
 
     def set_approve_each(self, on: bool) -> None:
@@ -1043,6 +1203,18 @@ class InterfaceWindow(QMainWindow):
             if session.consume_esc() and self.pending_confirm:
                 confirm.decide("canceled", "canceled by Esc")
                 self.pending_confirm = None
+            event = session.consume_ptt()
+            if event == "start":
+                self.ptt_start()
+            elif event == "stop":
+                self.ptt_stop()
+            elif event == "cancel":
+                self.ptt_cancel()
+        if self.voice_phase == "listening":
+            self.voice_seconds = voice.recording_seconds()
+            self.voice_level = voice.audio_level()
+            if self.hud is not None:
+                self.hud.refresh()
 
     def _clear_stale(self) -> None:
         self.office.cancel_all("refused: Interface restarted")
@@ -1198,6 +1370,46 @@ class InterfaceWindow(QMainWindow):
         elif heard == "":
             self._voice_text = None
             self._show_prompt_reply()
+        ptt = getattr(self, "_ptt_text", None)
+        if ptt:
+            self._ptt_text = None
+            self._ptt_busy = False
+            self.voice_phase = ""
+            self.heard_text = ptt
+            self._heard_until = time.time() + 2.5
+            self.prompt_reply = ptt
+            self._show_prompt_reply()
+            self.submit_prompt_text(ptt)
+        elif ptt == "":
+            self._ptt_text = None
+            self._ptt_busy = False
+            self.voice_phase = ""
+            self._show_prompt_reply()
+        if self.heard_text and time.time() >= self._heard_until:
+            self.heard_text = ""
+        status = getattr(self, "_direct_status", "")
+        if status and self._direct_reply is None and not self._direct_error:
+            if self.prompt_reply != status:
+                self.prompt_reply = status
+                self._show_prompt_reply()
+        if self._direct_reply is not None:
+            reply = self._direct_reply
+            err = self._direct_error
+            self._direct_reply = None
+            self._direct_error = ""
+            self._direct_status = ""
+            snippet = (err or reply or "Done.")
+            if len(snippet) > 180:
+                snippet = snippet[:179] + "…"
+            self.prompt_reply = snippet
+            self._show_prompt_reply()
+            if reply and not err:
+                try:
+                    annotate.apply(
+                        annotate.validate("label", {"x": 40, "y": 80, "text": snippet[:80], "ttl": 4, "screen": True})
+                    )
+                except Exception:
+                    pass
         if self._prompt_rid:
             from .bridge_client import read_reply
 
@@ -1213,6 +1425,8 @@ class InterfaceWindow(QMainWindow):
         self._epoch += 1
         for t in (self.beat_timer, self.poll_timer, self.panic_timer):
             t.stop()
+        self._direct_cancel = True
+        voice.cancel_recording()
         self.office.cancel_all("refused: Interface closed")
         if self._pipe is not None:
             self._pipe.stop()
@@ -1246,6 +1460,111 @@ class InterfaceWindow(QMainWindow):
             self.tray.hide()
         super().closeEvent(event)
         QApplication.quit()
+
+
+class SettingsDialog(QDialog):
+    """Routing, push-to-talk, Whisper model, and Direct API connection."""
+
+    def __init__(self, host) -> None:
+        super().__init__(host)
+        self.host = host
+        self.setWindowTitle("Interface Settings")
+        self.setMinimumWidth(460)
+        loaded = settings.public_settings()
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.routing = QComboBox()
+        self.routing.addItems(["bridge", "direct"])
+        self.routing.setCurrentText(str(loaded.get("routing") or "bridge"))
+        form.addRow("Prompt routing", self.routing)
+        self.ptt = QLineEdit(str(loaded.get("ptt_hotkey") or hotkey.DEFAULT_PTT))
+        form.addRow("Push-to-talk", self.ptt)
+        self.whisper = QComboBox()
+        self.whisper.addItems(list(voice.WHISPER_MODELS))
+        self.whisper.setCurrentText(str(loaded.get("whisper_model") or voice.DEFAULT_WHISPER_MODEL))
+        form.addRow("Whisper model", self.whisper)
+        self.base_url = QLineEdit(str(loaded.get("direct_base_url") or settings.DEFAULT_BASE_URL))
+        form.addRow("Direct API URL", self.base_url)
+        self.model = QLineEdit(str(loaded.get("direct_model") or settings.DEFAULT_MODEL))
+        form.addRow("Direct API model", self.model)
+        self.api_key = QLineEdit()
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key.setPlaceholderText("saved" if loaded.get("has_api_key") else "API key (optional for local Ollama)")
+        form.addRow("Direct API key", self.api_key)
+        self.screenshot = QCheckBox("Send a screenshot with Direct API prompts")
+        self.screenshot.setChecked(bool(loaded.get("direct_screenshot", True)))
+        form.addRow("", self.screenshot)
+        lay.addLayout(form)
+        self.status = QLabel("")
+        self.status.setObjectName("Dim")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        row = QHBoxLayout()
+        test_btn = _no_focus(QPushButton("Test Connection"))
+        test_btn.clicked.connect(self.test_connection)
+        save_btn = _no_focus(QPushButton("Save"))
+        save_btn.clicked.connect(self.save)
+        close_btn = _no_focus(QPushButton("Close"))
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(test_btn)
+        row.addStretch()
+        row.addWidget(save_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+
+    def _apply_fields(self) -> None:
+        settings.save_settings(
+            routing=self.routing.currentText(),
+            ptt_hotkey=self.ptt.text(),
+            whisper_model=self.whisper.currentText(),
+            direct_base_url=self.base_url.text(),
+            direct_model=self.model.text(),
+            direct_screenshot=self.screenshot.isChecked(),
+        )
+        typed = self.api_key.text().strip()
+        if typed:
+            settings.save_api_key(typed)
+            self.api_key.clear()
+            self.api_key.setPlaceholderText("saved")
+
+    def save(self) -> None:
+        try:
+            self._apply_fields()
+        except Exception as exc:
+            self.status.setText(str(exc))
+            return
+        self.status.setText("Saved.")
+        self.accept()
+
+    def test_connection(self) -> None:
+        try:
+            self._apply_fields()
+        except Exception as exc:
+            self.status.setText(str(exc))
+            return
+        self.status.setText("Testing…")
+
+        def worker() -> None:
+            try:
+                msg = direct_agent.test_connection(
+                    base_url=self.base_url.text(),
+                    model=self.model.text(),
+                )
+                self._test_result = msg
+            except Exception as exc:
+                self._test_result = settings.redact(str(exc))
+
+        self._test_result = None
+        threading.Thread(target=worker, name="interface-direct-test", daemon=True).start()
+
+        def poll() -> None:
+            result = getattr(self, "_test_result", None)
+            if result is None:
+                QTimer.singleShot(100, poll)
+                return
+            self.status.setText(str(result))
+
+        QTimer.singleShot(100, poll)
 
 
 # Handles kept alive so the named mutexes stay held until this process exits.
@@ -1313,6 +1632,15 @@ def main() -> int:
                 state.log_event("interface", "info", "prompt hotkey ctrl+d")
         except Exception as exc:
             state.log_event("interface", "error", f"prompt hotkey: {exc}")
-    hooks.install_hooks(watch_mouse=win.watching_mouse)
+    ptt = settings.load_settings().get("ptt_hotkey") or hotkey.DEFAULT_PTT
+    hooked = hooks.install_hooks(watch_mouse=win.watching_mouse, ptt_hotkey=ptt)
+    if hooked is False:
+        state.log_event(
+            "interface",
+            "warning",
+            "low-level keyboard/mouse hooks did not start; Esc-Esc, mouse takeover, and push-to-talk are inactive",
+        )
+    else:
+        state.log_event("interface", "info", f"push-to-talk {ptt}")
     install_hotkey_filter(app, win)
     return app.exec()

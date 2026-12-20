@@ -14,6 +14,8 @@ Everything lives in one folder for this Windows user:
     speed.json           deliberate / balanced / fast action pacing
     confirm.json         pending HUD review from `interface-cli confirm`
     agent_cursor.json    last agent pointer position for the overlay ripple
+    settings.json        HUD routing, push-to-talk, Whisper model, Direct API URL
+    direct_api.dpapi     Direct API key, GUI-only, user-scope DPAPI
     shots\\               screenshots written by `screenshot`
     bridge\\              the Grok Bot (bridge) provider mailbox
 
@@ -24,7 +26,8 @@ window's memory across a session and are not restored on launch.
 approve_each in control.json is a live mirror only; the restart value is
 read from approve_each.dpapi by the GUI, never by the CLI.
 
-No credentials are ever written here. Nothing here opens a socket.
+The Direct API key is never stored in plaintext here. Nothing here opens a
+listening socket. Direct API mode makes outbound HTTPS calls from the window.
 The folder is rejected when a symlink or junction would point it somewhere
 else, and its permissions are limited to the current user.
 """

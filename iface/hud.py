@@ -106,7 +106,7 @@ def status_text(
 
 def build_hud_window(owner):
     """Create the HUD widget. Imported lazily so Linux unit tests can skip Qt."""
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QColor, QPainter, QPainterPath
     from PySide6.QtWidgets import (
         QComboBox,
@@ -137,8 +137,9 @@ def build_hud_window(owner):
             )
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-            self.setMinimumWidth(420)
+            self.setMinimumWidth(500)
             self.prompt_open = False
+            self._pulse_on = False
 
             root = QVBoxLayout(self)
             root.setContentsMargins(16, 8, 12, 8)
@@ -153,6 +154,10 @@ def build_hud_window(owner):
             self.state_lab = QLabel("ARMED")
             self.state_lab.setStyleSheet("font-weight: 800; font-size: 13px;")
             row.addWidget(self.state_lab, 1)
+            self.mode_btn = _no_focus(QPushButton("Bridge"))
+            self.mode_btn.setToolTip("Switch Bridge / Direct API")
+            self.mode_btn.clicked.connect(host.toggle_routing)
+            row.addWidget(self.mode_btn)
 
             self.approve_btn = _no_focus(QPushButton("Approve"))
             self.approve_btn.setObjectName("Approve")
@@ -226,6 +231,13 @@ def build_hud_window(owner):
             root.addWidget(self.prompt_row)
             root.addWidget(self.reply_lab)
             self.reply_lab.hide()
+            self.listen_lab = QLabel("")
+            self.listen_lab.setStyleSheet("color: #f5c97a; font-weight: 800;")
+            self.listen_lab.hide()
+            root.addWidget(self.listen_lab)
+            self._pulse = QTimer(self)
+            self._pulse.setInterval(400)
+            self._pulse.timeout.connect(self._tick_pulse)
 
             self.approve_btn.hide()
             self.deny_btn.hide()
@@ -305,7 +317,37 @@ def build_hud_window(owner):
             else:
                 self.confirm_row.hide()
             self.prompt_row.setVisible(self.prompt_open)
+            routing = str(getattr(host, "routing", "bridge") or "bridge")
+            self.mode_btn.setText("Direct" if routing == "direct" else "Bridge")
+            voice_phase = str(getattr(host, "voice_phase", "") or "")
+            if voice_phase == "listening":
+                extra = ""
+                seconds = float(getattr(host, "voice_seconds", 0.0) or 0.0)
+                level = float(getattr(host, "voice_level", 0.0) or 0.0)
+                if seconds:
+                    extra = f"  {seconds:.1f}s"
+                if level:
+                    extra += f"  ·  {int(level * 100)}%"
+                self.listen_lab.setText("LISTENING..." + extra)
+                self.listen_lab.show()
+                if not self._pulse.isActive():
+                    self._pulse.start()
+                self.state_lab.setText("LISTENING...")
+                self.state_lab.setStyleSheet("font-weight: 800; font-size: 13px; color: #f5c97a;")
+                self.dot.setStyleSheet("color: #f5c97a; font-size: 14px;")
+            elif voice_phase == "transcribing":
+                self.listen_lab.setText("TRANSCRIBING...")
+                self.listen_lab.show()
+                self._pulse.stop()
+                self.state_lab.setText("TRANSCRIBING...")
+                self.state_lab.setStyleSheet("font-weight: 800; font-size: 13px; color: #8fd4a8;")
+            else:
+                self.listen_lab.hide()
+                self._pulse.stop()
+            heard = str(getattr(host, "heard_text", "") or "")
             reply = getattr(host, "prompt_reply", "") or ""
+            if heard and not reply:
+                reply = heard
             if reply:
                 self.reply_lab.setText(reply)
                 self.reply_lab.show()
@@ -322,7 +364,15 @@ def build_hud_window(owner):
                 height += 36
             if reply:
                 height += 22
+            if voice_phase:
+                height += 22
             self.setFixedHeight(height)
+
+        def _tick_pulse(self) -> None:
+            self._pulse_on = not self._pulse_on
+            color = "#ffd27a" if self._pulse_on else "#f5c97a"
+            self.listen_lab.setStyleSheet(f"color: {color}; font-weight: 800;")
+            self.dot.setStyleSheet(f"color: {color}; font-size: 14px;")
 
         def set_prompt_open(self, on: bool) -> None:
             self.prompt_open = bool(on)

@@ -149,8 +149,10 @@ re-arming after a kill, `paste` and `bridge reply` need an explicit
 confirmation in the window (Windows Hello where it is set up). Read
 the security model below before you relax any of this.
 
-Interface adds no model and no network service. Where the agent gets its
-screenshots and decisions from is up to the agent.
+Bridge mode adds no model and no network service. Where that agent gets its
+screenshots and decisions from is up to the agent. Direct API mode is
+optional: the window can call a user-configured Chat Completions URL, with
+the key sealed by Windows DPAPI.
 
 ## What it is
 
@@ -215,10 +217,15 @@ exit 2. Confirm does not replace approve-each or Hello.
 The overlay draws a short click-through ripple at the agent pointer; it is
 excluded from screenshots and hit-testing.
 
-**HUD prompt.** `Ask` or `Ctrl+D` opens a slim prompt bar. Send writes a
-request into the bridge mailbox. The HUD shows the reply snippet when
-`bridge reply` arrives. Mic uses Windows speech recognition when it is
-installed; otherwise type the prompt. No cloud keys are used.
+**HUD prompt.** `Ask` or `Ctrl+D` opens a slim prompt bar. In **Bridge**
+mode, Send writes a request into the bridge mailbox and the HUD shows the
+reply snippet when `bridge reply` arrives. In **Direct API** mode, Send
+talks to a configured OpenAI-compatible endpoint and runs a short local
+tool loop. Mic uses local Whisper when `faster-whisper` and a capture
+backend are installed; otherwise it falls back to Windows speech
+recognition. Hold the push-to-talk key (default **Right Alt**) to speak
+hands-free: the HUD shows `LISTENING...`, then `TRANSCRIBING...`, then
+submits the recognized text.
 
 ## Screenshot size and coordinate spaces
 
@@ -247,9 +254,31 @@ recorded in `last_shot.json` (`iw`, `ih`, `space`) and printed by `screenshot` a
 
 There is no network listener. Pause, kill, the log, screenshots, plan usage, and annotations are files under `%LOCALAPPDATA%\Interface`. An approval is not one of those files. interface-cli always asks the open window over a private per-user named pipe, even if `control.json` says approve-each is off. The window keeps the live switch in memory. It can also remember approve-each across restarts in `approve_each.dpapi`, a user-scope DPAPI file that only the GUI reads and writes, bound to this user's SID and a purpose string. A missing, tampered, or unverifiable value, a DPAPI error, or any machine without DPAPI, falls back to approve-each on. Forging `control.json` cannot turn it off for the next launch. Turning approve-each off, and saving that off value, still requires Windows Hello in the window; turning it on is saved immediately. Kill also saves approve-each back on, so a restart after a panic cannot resume unattended mode without Hello. The window banner and log show when a saved off value was confirmed, for example `Approve-each OFF since Nov 13, 2026, 11:26 AM (saved setting)`. The decision is tied to a one-time nonce and a hash of the action, including resolved screen points and `--out`. Forging `decisions\*.json`, `control.json`, or `gui.json` cannot approve an action or skip the pipe. Windows Hello is only for re-arm, turning approve-each off, paste, and bridge reply, and the prompt belongs to the Interface window. If Hello is not set up, Approve-click actions still work; those four wait for an explicit choice in the window. Nothing runs unless the window is open, it is not paused, and it has not been killed. Approve-each is on by default. Kill and Pause are not restored after a restart.
 The CLI refuses clicks, scrolls, and keys that would hit Interface (including its tray menu, the compact HUD, or any window in its process) or a Windows Hello / credential prompt (`CredentialUIBroker.exe` or class `Credential Dialog Xaml Host`). The click-through annotation overlay is skipped by that hit-test, so a click still lands on the window underneath. The hit-test is repeated immediately before every button-down and before a drag is released; a refused drag moves back to the start before the button comes up. Type, key, and paste re-check the foreground before each character, chord, or ctrl+v. A missing foreground is retried once after 50 ms, then refused. Injected input is tagged with a `dwExtraInfo` marker, and the Interface window ignores mouse, key, pointer, and touch messages that carry it (including title-bar clicks) when they arrive as `windows_generic_MSG` and match the last `GetMessage` time and position, so a stale tag cannot eat a real click. A failed hit-test is a refusal. If a window cannot be inspected, the refusal says so rather than calling it a Hello prompt. Buttons can't take keyboard focus.
-Closing the window stops everything. The app stores no credentials.
+Closing the window stops everything. Bridge mode stores no credentials. Direct API mode stores the key only as a
+user-scope DPAPI blob (`direct_api.dpapi`), never in the repo or logs.
 
-The Grok Bot bridge is a file mailbox under `%LOCALAPPDATA%\Interface\bridge`: a client app writes a model request there, Grok Bot reads it with `interface-cli bridge pull` and answers with `interface-cli bridge reply`. No key is used or stored, and nothing listens on the network.
+The Grok Bot bridge is a file mailbox under `%LOCALAPPDATA%\Interface\bridge`: a client app writes a model request there, Grok Bot reads it with `interface-cli bridge pull` and answers with `interface-cli bridge reply`. Bridge mode uses no key, and nothing listens on the network.
+
+## Voice, push-to-talk, and Direct API
+
+Optional local packages (`pip install -r requirements-voice.txt`) enable
+`faster-whisper` (`tiny.en` / `base.en` / `small.en`, CPU `int8`) and
+microphone capture via `sounddevice`, `pyaudio`, or Windows `winmm`. The
+PyInstaller spec bundles those packages when they are present and still
+builds when they are not.
+
+**Settings** on the window chooses Bridge or Direct API, the push-to-talk
+key, the Whisper model, and the Direct API URL / model / key. **Test
+Connection** checks the endpoint. The HUD badge shows `Bridge` or `Direct`
+and can switch modes.
+
+Direct API accepts any OpenAI-compatible base URL, for example
+`https://api.x.ai/v1`, `https://api.openai.com/v1`, or
+`http://localhost:11434/v1`. Each HUD prompt may include a scaled
+screenshot, then a tool loop (at most 8 turns) that can focus, click,
+double-click, type, key, scroll, open a URL or app, annotate, screenshot,
+or batch. Pause, KILL, Esc Esc, and mouse takeover interrupt the loop.
+Approve-each, Hello, and the existing hit-tests still apply.
 
 ## License
 

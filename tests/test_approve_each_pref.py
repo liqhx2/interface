@@ -245,6 +245,8 @@ def test_cli_source_cannot_change_the_setting():
     cli = (ROOT / "iface" / "cli.py").read_text(encoding="utf-8")
     assert "approve_each.dpapi" not in cli
     assert "prefs" not in cli
+    assert "direct_api.dpapi" not in cli
+    assert "settings" not in cli
     tree = ast.parse(cli)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -257,7 +259,7 @@ def test_cli_source_cannot_change_the_setting():
                 assert alias.name != "prefs"
     # And no other non-GUI iface module should import it either.
     for path in sorted((ROOT / "iface").glob("*.py")):
-        if path.name in {"prefs.py", "gui.py"}:
+        if path.name in {"prefs.py", "gui.py", "settings.py"}:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

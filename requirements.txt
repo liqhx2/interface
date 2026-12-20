@@ -1,1 +1,2 @@
 PySide6-Essentials>=6.6
+# Optional voice extras: pip install -r requirements-voice.txt
