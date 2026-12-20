@@ -85,6 +85,19 @@ def test_dictate_falls_back_when_whisper_missing(monkeypatch):
             voice.dictate()
 
 
+def test_spec_collects_faster_whisper_vad_assets():
+    spec = (ROOT / "interface.spec").read_text(encoding="utf-8")
+    assert "collect_data_files" in spec
+    assert 'collect_data_files("faster_whisper")' in spec
+    assert "vad_filter=True" in (ROOT / "iface" / "voice.py").read_text(encoding="utf-8")
+    try:
+        import faster_whisper
+    except Exception:
+        return
+    assets = Path(faster_whisper.__file__).resolve().parent / "assets"
+    assert (assets / "silero_vad_v6.onnx").is_file()
+
+
 def test_whisper_model_names():
     from iface.voice import normalize_model
 

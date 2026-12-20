@@ -22,6 +22,20 @@ for _name in ("faster_whisper", "sounddevice", "numpy", "ctranslate2", "av", "py
             _exclude_numpy = False
     except Exception:
         pass
+
+# faster-whisper VAD loads silero_vad_v6.onnx from faster_whisper/assets/.
+# collect_data_files is a no-op when the package is missing.
+_datas = [
+    ("assets/interface.ico", "assets"),
+    ("assets/interface.png", "assets"),
+]
+if "faster_whisper" in _optional_hidden:
+    try:
+        from PyInstaller.utils.hooks import collect_data_files
+
+        _datas += collect_data_files("faster_whisper")
+    except Exception:
+        pass
 icon_ico = str(root / "assets" / "interface.ico") if (root / "assets" / "interface.ico").is_file() else None
 version = str(root / "interface_version_info.txt") if (root / "interface_version_info.txt").is_file() else None
 
@@ -29,10 +43,7 @@ a = Analysis(
     ["interface_app.py"],
     pathex=[str(root)],
     binaries=[],
-    datas=[
-        ("assets/interface.ico", "assets"),
-        ("assets/interface.png", "assets"),
-    ],
+    datas=_datas,
     hiddenimports=[
         "PySide6.QtCore",
         "PySide6.QtGui",

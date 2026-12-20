@@ -57,6 +57,9 @@ def test_packaging_spec_uses_interface_icon_and_pyside6():
         assert name in text
     assert "rth_boot.py" in text
     assert "PySide6.QtWidgets" in text
+    assert "collect_data_files" in text
+    assert 'collect_data_files("faster_whisper")' in text
+    assert "faster_whisper" in text
 
 
 def test_icon_files_are_a_png_and_a_multi_size_ico():
