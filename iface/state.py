@@ -11,6 +11,9 @@ Everything lives in one folder for this Windows user:
     usage.json           optional Grok Bot plan-usage snapshot, written by the CLI
     annotations.json     on-screen drawings from `interface-cli annotate`
     overlay_capture.json whether the next screenshot should include the overlay
+    speed.json           deliberate / balanced / fast action pacing
+    confirm.json         pending HUD review from `interface-cli confirm`
+    agent_cursor.json    last agent pointer position for the overlay ripple
     shots\\               screenshots written by `screenshot`
     bridge\\              the Grok Bot (bridge) provider mailbox
 

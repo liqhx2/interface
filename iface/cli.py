@@ -38,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=approvals.APPROVAL_TTL,
         help="seconds to wait for the user's approval (expires after 90 seconds)",
     )
+    p.add_argument(
+        "--speed",
+        choices=("deliberate", "balanced", "fast"),
+        default="",
+        help="pace pointer moves, clicks, and typing for this call",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="window, pause, kill, and approve-each state")
@@ -146,6 +152,18 @@ def build_parser() -> argparse.ArgumentParser:
     rm = ans.add_parser("remove", help="remove one annotation by id")
     rm.add_argument("--id", required=True)
     ans.add_parser("clear", help="remove every annotation")
+
+    bt = sub.add_parser("batch", help="run a JSON array of steps in one call")
+    src = bt.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file", help="JSON file with an array of steps")
+    src.add_argument("--stdin", action="store_true", help="read the JSON array from stdin")
+    src.add_argument("--steps", help="inline JSON array of steps")
+
+    cf = sub.add_parser("confirm", help="pause for a human review; never clicks or types")
+    cf.add_argument("--message", required=True, help="text shown on the HUD and main window")
+    cf.add_argument("--seconds", type=float, default=0.0, help="countdown length, or wait timeout (0 = no timeout)")
+    cf.add_argument("--mode", choices=("wait", "countdown"), default="wait",
+                    help="wait: Continue/Cancel; countdown: auto-continue unless canceled")
 
     b = sub.add_parser("bridge", help="the Grok Bot (bridge) provider mailbox")
     bs = b.add_subparsers(dest="bridge_cmd", required=True)
@@ -422,6 +440,7 @@ def cmd_status(_ns) -> int:
             "last_shot": state.load_last_shot(),
             "pause_reason": b.pause_reason if c.paused else "",
             "compact": bool(b.compact),
+            "speed": __import__("iface.speed", fromlist=["current"]).current(),
         },
         EXIT_OK,
     )
@@ -476,6 +495,119 @@ def cmd_annotate(ns: argparse.Namespace) -> int:
         },
         EXIT_OK,
     )
+
+
+def _read_batch_steps(ns: argparse.Namespace) -> list:
+    from .batch import BatchError, parse_steps
+
+    if getattr(ns, "file", None):
+        with open(ns.file, encoding="utf-8-sig") as fh:
+            raw = fh.read()
+    elif getattr(ns, "stdin", False):
+        raw = sys.stdin.read()
+    else:
+        raw = ns.steps
+    try:
+        return parse_steps(raw)
+    except BatchError:
+        raise
+
+
+def cmd_batch(ns: argparse.Namespace) -> int:
+    """Run several steps after one approval. Stops on the first failure."""
+    from .batch import BatchError, BatchStopped, collect_points, public_steps, run_batch, summarize
+
+    try:
+        steps = _read_batch_steps(ns)
+    except (BatchError, OSError) as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+    why = _window_open()
+    if why:
+        return _emit({"ok": False, "refused": why, "completed": 0, "results": [], "stopped": True}, EXIT_REFUSED)
+    shot = state.load_last_shot()
+    try:
+        points = collect_points(steps, shot)
+        for step in steps:
+            if step["kind"] in {"click", "move", "drag", "scroll", "type", "key", "focus"}:
+                actions.guard_self(step["kind"], actions.points_of(step["kind"], step, shot), state.Heartbeat.load(), actions.foreground_hwnd())
+    except actions.ActionError as exc:
+        refused = str(exc).startswith("refused")
+        return _emit({"ok": False, "error": str(exc), "completed": 0, "results": [], "stopped": True}, EXIT_REFUSED if refused else EXIT_ERR)
+    from . import speed as pace
+
+    pace.set_override(getattr(ns, "speed", "") or None)
+    summary = summarize(steps)
+    args = {"steps": public_steps(steps), "speed": getattr(ns, "speed", "") or ""}
+    state.log_event("batch", "asking", summary, args)
+    approved, note = approvals.request("batch", args, summary, ns.approve_timeout, screen=points, out="")
+    if not approved:
+        state.log_event("batch", "denied", note, args)
+        return _emit(
+            {
+                "ok": False,
+                "refused": note if str(note).startswith("refused") else f"denied by the user: {note}",
+                "completed": 0,
+                "results": [],
+                "stopped": True,
+                "reason": note,
+            },
+            EXIT_REFUSED,
+        )
+    why = _window_open()
+    if why:
+        return _emit({"ok": False, "refused": why, "completed": 0, "results": [], "stopped": True}, EXIT_REFUSED)
+    try:
+        try:
+            with _Lock():
+                result = run_batch(steps, should_cancel=_cancel_check())
+        except BatchStopped as exc:
+            state.log_event("batch", "refused" if exc.code == 2 else "error", exc.reason, args)
+            payload = {
+                "ok": False,
+                "stopped": True,
+                "reason": exc.reason,
+                "index": exc.index,
+                "completed": len(exc.results),
+                "results": exc.results,
+            }
+            if exc.code == 3:
+                payload["error"] = "timeout"
+                return _emit(payload, EXIT_TIMEOUT)
+            if exc.code == 1:
+                payload["error"] = exc.reason
+                return _emit(payload, EXIT_ERR)
+            payload["refused"] = exc.reason
+            return _emit(payload, EXIT_REFUSED)
+        state.log_event("batch", "done", summary, args)
+        return _emit(result, EXIT_OK)
+    finally:
+        pace.set_override(None)
+
+
+def cmd_confirm(ns: argparse.Namespace) -> int:
+    """Show a review banner and wait. Does not click, type, or skip approve-each."""
+    from .confirm import ConfirmCanceled, ConfirmError, start, validate, wait_for_decision
+
+    try:
+        spec = validate(ns.message, ns.seconds, ns.mode)
+    except ConfirmError as exc:
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+    why = state.gate(state.Control.load(), state.Heartbeat.load())
+    if why:
+        return _emit({"ok": False, "refused": why}, EXIT_REFUSED)
+    record = start(spec)
+    state.log_event("confirm", "asking", spec["message"], spec)
+
+    def stop() -> str | None:
+        return state.gate(state.Control.load(), state.Heartbeat.load())
+
+    try:
+        decided = wait_for_decision(record, should_stop=stop)
+    except ConfirmCanceled as exc:
+        state.log_event("confirm", "denied", exc.reason, spec)
+        return _emit({"ok": False, "refused": exc.reason, "canceled": True, "id": record["id"]}, EXIT_REFUSED)
+    state.log_event("confirm", "done", spec["message"], spec)
+    return _emit({"ok": True, "done": "continued", "id": decided.get("id"), "message": spec["message"]}, EXIT_OK)
 
 
 def cmd_bridge(ns: argparse.Namespace) -> int:
@@ -542,7 +674,17 @@ def _main(argv: list[str] | None) -> int:
         return cmd_wait(ns)
     if ns.cmd == "annotate":
         return cmd_annotate(ns)
-    return cmd_action(ns)
+    if ns.cmd == "batch":
+        return cmd_batch(ns)
+    if ns.cmd == "confirm":
+        return cmd_confirm(ns)
+    from . import speed as pace
+
+    pace.set_override(getattr(ns, "speed", "") or None)
+    try:
+        return cmd_action(ns)
+    finally:
+        pace.set_override(None)
 
 
 if __name__ == "__main__":

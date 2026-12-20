@@ -3752,6 +3752,7 @@ def _type_text(
     should_cancel: Callable[[], bool] | None,
     *,
     before_key: Callable[[], None] | None = None,
+    delay: float = 0.008,
 ) -> str:
     if len(text) > TYPE_CAP:
         text = text[:TYPE_CAP]
@@ -3774,7 +3775,7 @@ def _type_text(
             for i in range(0, len(data), 2):
                 _send_unicode(int.from_bytes(data[i : i + 2], "little"))
         count += 1
-        time.sleep(0.008)
+        time.sleep(max(0.0, float(delay)))
     note = f"typed {count} characters"
     if len(text) >= TYPE_CAP:
         note += f" (capped at {TYPE_CAP})"

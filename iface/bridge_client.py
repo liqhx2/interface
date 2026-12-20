@@ -177,6 +177,29 @@ def chat_stream(
 # --- the Grok Bot side (used by interface-cli) ------------------------------
 
 
+def submit_user_prompt(text: str) -> str:
+    """Write a chat request the HUD prompt bar created. Does not wait."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        raise ValueError("prompt is empty")
+    st = _iface()
+    folder = bridge_dir()
+    rid = uuid.uuid4().hex[:12]
+    req = build_request(rid, [{"role": "user", "content": cleaned}], None, folder)
+    st.write_json(folder / f"req-{rid}.json", req)
+    st.log_event("bridge", "waiting", f"HUD prompt {rid}", {"id": rid})
+    return rid
+
+
+def read_reply(rid: str) -> str | None:
+    if not valid_bridge_id(rid):
+        return None
+    data = _iface().read_json(bridge_dir() / f"reply-{rid}.json")
+    if isinstance(data, dict):
+        return str(data.get("text") or "")
+    return None
+
+
 def pending() -> list[dict]:
     st = _iface()
     out = []

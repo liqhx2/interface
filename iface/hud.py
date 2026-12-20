@@ -109,9 +109,12 @@ def build_hud_window(owner):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QPainter, QPainterPath
     from PySide6.QtWidgets import (
+        QComboBox,
         QHBoxLayout,
         QLabel,
+        QLineEdit,
         QPushButton,
+        QVBoxLayout,
         QWidget,
     )
 
@@ -134,11 +137,14 @@ def build_hud_window(owner):
             )
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-            self.setFixedHeight(HUD_HEIGHT)
             self.setMinimumWidth(420)
+            self.prompt_open = False
 
-            row = QHBoxLayout(self)
-            row.setContentsMargins(16, 8, 12, 8)
+            root = QVBoxLayout(self)
+            root.setContentsMargins(16, 8, 12, 8)
+            root.setSpacing(6)
+
+            row = QHBoxLayout()
             row.setSpacing(8)
 
             self.dot = QLabel("●")
@@ -169,9 +175,57 @@ def build_hud_window(owner):
             )
             self.kill_btn.clicked.connect(host.kill)
             row.addWidget(self.kill_btn)
+            self.speed_box = _no_focus(QComboBox())
+            self.speed_box.addItems(["deliberate", "balanced", "fast"])
+            self.speed_box.setCurrentText(getattr(host, "speed", "balanced"))
+            self.speed_box.currentTextChanged.connect(host.set_speed)
+            row.addWidget(self.speed_box)
+            self.ask_btn = _no_focus(QPushButton("Ask"))
+            self.ask_btn.clicked.connect(host.toggle_prompt)
+            row.addWidget(self.ask_btn)
             self.expand_btn = _no_focus(QPushButton("Expand"))
             self.expand_btn.clicked.connect(host.show_full_window)
             row.addWidget(self.expand_btn)
+            root.addLayout(row)
+
+            self.confirm_row = QWidget()
+            confirm_lay = QHBoxLayout(self.confirm_row)
+            confirm_lay.setContentsMargins(0, 0, 0, 0)
+            self.confirm_lab = QLabel("")
+            self.confirm_lab.setWordWrap(True)
+            self.confirm_lab.setStyleSheet("color: #f5c97a; font-weight: 700;")
+            confirm_lay.addWidget(self.confirm_lab, 1)
+            self.continue_btn = _no_focus(QPushButton("Continue"))
+            self.continue_btn.setObjectName("Approve")
+            self.continue_btn.clicked.connect(lambda: host.answer_confirm(True))
+            self.cancel_btn = _no_focus(QPushButton("Cancel"))
+            self.cancel_btn.setObjectName("Deny")
+            self.cancel_btn.clicked.connect(lambda: host.answer_confirm(False))
+            confirm_lay.addWidget(self.continue_btn)
+            confirm_lay.addWidget(self.cancel_btn)
+            self.confirm_row.hide()
+            root.addWidget(self.confirm_row)
+
+            self.prompt_row = QWidget()
+            prompt_lay = QHBoxLayout(self.prompt_row)
+            prompt_lay.setContentsMargins(0, 0, 0, 0)
+            self.prompt_edit = QLineEdit()
+            self.prompt_edit.setPlaceholderText("Ask Grok Bot…")
+            self.prompt_edit.returnPressed.connect(host.submit_prompt)
+            self.voice_btn = _no_focus(QPushButton("Mic"))
+            self.voice_btn.clicked.connect(host.start_voice)
+            self.send_btn = _no_focus(QPushButton("Send"))
+            self.send_btn.clicked.connect(host.submit_prompt)
+            prompt_lay.addWidget(self.prompt_edit, 1)
+            prompt_lay.addWidget(self.voice_btn)
+            prompt_lay.addWidget(self.send_btn)
+            self.reply_lab = QLabel("")
+            self.reply_lab.setObjectName("Dim")
+            self.reply_lab.setWordWrap(True)
+            self.prompt_row.hide()
+            root.addWidget(self.prompt_row)
+            root.addWidget(self.reply_lab)
+            self.reply_lab.hide()
 
             self.approve_btn.hide()
             self.deny_btn.hide()
@@ -241,7 +295,46 @@ def build_hud_window(owner):
             self.deny_btn.setVisible(pending)
             self.pause_btn.setEnabled(not host.killed)
             self.pause_btn.setText("Resume" if host.paused else "Pause")
+            pending_confirm = getattr(host, "pending_confirm", None)
+            if pending_confirm:
+                extra = ""
+                if pending_confirm.get("mode") == "countdown":
+                    extra = f" · {int(float(pending_confirm.get('seconds') or 0))}s"
+                self.confirm_lab.setText(str(pending_confirm.get("message") or "") + extra)
+                self.confirm_row.show()
+            else:
+                self.confirm_row.hide()
+            self.prompt_row.setVisible(self.prompt_open)
+            reply = getattr(host, "prompt_reply", "") or ""
+            if reply:
+                self.reply_lab.setText(reply)
+                self.reply_lab.show()
+            else:
+                self.reply_lab.hide()
+            self.speed_box.blockSignals(True)
+            self.speed_box.setCurrentText(getattr(host, "speed", "balanced"))
+            self.speed_box.blockSignals(False)
             self.adjustSize()
-            self.setFixedHeight(HUD_HEIGHT)
+            height = HUD_HEIGHT
+            if pending_confirm:
+                height += 36
+            if self.prompt_open:
+                height += 36
+            if reply:
+                height += 22
+            self.setFixedHeight(height)
+
+        def set_prompt_open(self, on: bool) -> None:
+            self.prompt_open = bool(on)
+            flags = self.windowFlags()
+            if on:
+                flags &= ~Qt.WindowType.WindowDoesNotAcceptFocus
+            else:
+                flags |= Qt.WindowType.WindowDoesNotAcceptFocus
+            self.setWindowFlags(flags | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+            self.show()
+            if on:
+                self.prompt_edit.setFocus()
+            self.refresh()
 
     return HudWindow(owner)

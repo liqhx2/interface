@@ -23,9 +23,11 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QPlainTextEdit,
@@ -36,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, annotate, hello, hooks, hotkey, hud, overlay, prefs, state, usage
+from . import __version__, annotate, confirm, cursor as agent_cursor, hello, hooks, hotkey, hud, overlay, prefs, speed, state, usage, voice
 from .approvals import ApprovalOffice, PipeServer
 from .identity import APP_USER_MODEL_ID, acquire_single_instance, windows_mutex
 
@@ -237,6 +239,9 @@ class _HotkeyFilter(QAbstractNativeEventFilter):
             if self.host._hotkey.matches(mid, wparam):
                 self.host.toggle_hud()
                 return True, 0
+            if int(mid) == hotkey.WM_HOTKEY and int(wparam) == hotkey.PROMPT_HOTKEY_ID:
+                self.host.toggle_prompt()
+                return True, 0
         except Exception:
             return False, 0
         return False, 0
@@ -284,6 +289,11 @@ class InterfaceWindow(QMainWindow):
         self.mouse_takeover = True
         self.active_action = ""
         self._overlay_in_capture = False
+        self.speed = speed.load()
+        self.pending_confirm = None
+        self.prompt_open = False
+        self.prompt_reply = ""
+        self._prompt_rid = ""
         self._hello_nonce = ""
         self.control.approve_each = self.approve_each
         self.control.killed = False
@@ -374,8 +384,52 @@ class InterfaceWindow(QMainWindow):
         self.compact_btn = _no_focus(QPushButton("Compact HUD"))
         self.compact_btn.clicked.connect(self.show_compact_hud)
         row.addWidget(self.compact_btn)
+        self.speed_box = _no_focus(QComboBox())
+        self.speed_box.addItems(["deliberate", "balanced", "fast"])
+        self.speed_box.setCurrentText(self.speed)
+        self.speed_box.currentTextChanged.connect(self.set_speed)
+        row.addWidget(self.speed_box)
         row.addStretch()
         lay.addLayout(row)
+
+        self.confirm_panel = QFrame()
+        self.confirm_panel.setObjectName("Panel")
+        cp = QVBoxLayout(self.confirm_panel)
+        self.confirm_lab = QLabel("")
+        self.confirm_lab.setWordWrap(True)
+        self.confirm_lab.setStyleSheet("font-weight: 700; color: #f5c97a;")
+        cp.addWidget(self.confirm_lab)
+        cr = QHBoxLayout()
+        self.continue_btn = _no_focus(QPushButton("Continue"))
+        self.continue_btn.setObjectName("Approve")
+        self.continue_btn.clicked.connect(lambda: self.answer_confirm(True))
+        self.cancel_confirm_btn = _no_focus(QPushButton("Cancel"))
+        self.cancel_confirm_btn.setObjectName("Deny")
+        self.cancel_confirm_btn.clicked.connect(lambda: self.answer_confirm(False))
+        cr.addWidget(self.continue_btn)
+        cr.addWidget(self.cancel_confirm_btn)
+        cr.addStretch()
+        cp.addLayout(cr)
+        self.confirm_panel.hide()
+        lay.addWidget(self.confirm_panel)
+
+        prompt_row = QHBoxLayout()
+        self.prompt_edit = QLineEdit()
+        self.prompt_edit.setPlaceholderText("Ask Grok Bot…  (Ctrl+D)")
+        self.prompt_edit.returnPressed.connect(self.submit_prompt)
+        self.voice_btn = _no_focus(QPushButton("Mic"))
+        self.voice_btn.clicked.connect(self.start_voice)
+        self.send_btn = _no_focus(QPushButton("Send"))
+        self.send_btn.clicked.connect(self.submit_prompt)
+        prompt_row.addWidget(self.prompt_edit, 1)
+        prompt_row.addWidget(self.voice_btn)
+        prompt_row.addWidget(self.send_btn)
+        lay.addLayout(prompt_row)
+        self.prompt_reply_lab = QLabel("")
+        self.prompt_reply_lab.setObjectName("Dim")
+        self.prompt_reply_lab.setWordWrap(True)
+        self.prompt_reply_lab.hide()
+        lay.addWidget(self.prompt_reply_lab)
 
         self.usage_panel = QWidget()
         self.usage_panel.setObjectName("UsagePanel")
@@ -465,6 +519,7 @@ class InterfaceWindow(QMainWindow):
         self.overlay = overlay.build_overlay_window()
         self._annotate_seq = -1
         self._hotkey = hotkey.GlobalHotkey()
+        self._prompt_hotkey_ok = False
         self._tray()
         self._clear_stale()
         self._log_line(time.time(), "interface", "open", "window opened; access follows the switches above")
@@ -585,9 +640,95 @@ class InterfaceWindow(QMainWindow):
             executing=executing,
         )
 
+    def set_speed(self, name: str) -> None:
+        try:
+            self.speed = speed.save(name)
+        except speed.SpeedError:
+            return
+        if hasattr(self, "speed_box"):
+            self.speed_box.blockSignals(True)
+            self.speed_box.setCurrentText(self.speed)
+            self.speed_box.blockSignals(False)
+
+    def answer_confirm(self, continued: bool) -> None:
+        if not self.pending_confirm:
+            return
+        if continued:
+            confirm.decide("continued", "continued by the user")
+        else:
+            confirm.decide("canceled", "canceled by the user")
+        self.pending_confirm = None
+        self.confirm_panel.hide()
+        if self.hud is not None:
+            self.hud.refresh()
+
+    def toggle_prompt(self) -> None:
+        self.prompt_open = not self.prompt_open
+        if self.hud is not None:
+            self.hud.set_prompt_open(self.prompt_open)
+        if self.prompt_open:
+            if self.compact and self.hud is not None:
+                self.hud.prompt_edit.setFocus()
+            else:
+                self.prompt_edit.setFocus()
+
+    def submit_prompt(self) -> None:
+        text = ""
+        if self.compact and self.hud is not None and self.hud.prompt_open:
+            text = self.hud.prompt_edit.text()
+        else:
+            text = self.prompt_edit.text()
+        text = (text or "").strip()
+        if not text:
+            return
+        from .bridge_client import submit_user_prompt
+
+        try:
+            self._prompt_rid = submit_user_prompt(text)
+        except Exception as exc:
+            self.prompt_reply = f"could not send prompt: {exc}"
+            self._show_prompt_reply()
+            return
+        self.prompt_reply = "waiting for Grok Bot…"
+        self._show_prompt_reply()
+        if self.hud is not None:
+            self.hud.prompt_edit.clear()
+        self.prompt_edit.clear()
+        state.log_event("interface", "prompt", text)
+
+    def start_voice(self) -> None:
+        self.prompt_reply = "listening…"
+        self._show_prompt_reply()
+
+        def worker() -> None:
+            try:
+                heard = voice.dictate()
+                self._voice_text = heard
+            except voice.VoiceError as exc:
+                self._voice_text = ""
+                self.prompt_reply = str(exc)
+            except Exception as exc:
+                self._voice_text = ""
+                self.prompt_reply = f"voice input unavailable: {exc}"
+
+        self._voice_text = None
+        threading.Thread(target=worker, name="interface-voice", daemon=True).start()
+
+    def _show_prompt_reply(self) -> None:
+        if self.prompt_reply:
+            self.prompt_reply_lab.setText(self.prompt_reply)
+            self.prompt_reply_lab.show()
+        else:
+            self.prompt_reply_lab.hide()
+        if self.hud is not None:
+            self.hud.refresh()
+
     def pause_from_mouse(self) -> None:
         if self.killed or self.paused or not self.mouse_takeover:
             return
+        if self.pending_confirm:
+            confirm.decide("canceled", "canceled by mouse takeover")
+            self.pending_confirm = None
         self.pause_reason = "mouse"
         self.paused = True
         self.office.paused = True
@@ -612,6 +753,9 @@ class InterfaceWindow(QMainWindow):
         self._pending_off_token = ""
         self.killed = True
         self.pause_reason = ""
+        if self.pending_confirm:
+            confirm.decide("canceled", "canceled by KILL")
+            self.pending_confirm = None
         self.office.killed = True
         # Persist ON so a restart cannot resume unattended mode without Hello.
         self._apply_approve_each(True, persist=True)
@@ -640,6 +784,9 @@ class InterfaceWindow(QMainWindow):
         self.paused = not self.paused
         self.office.paused = self.paused
         self.pause_reason = "user" if self.paused else ""
+        if self.paused and self.pending_confirm:
+            confirm.decide("canceled", "canceled by Pause")
+            self.pending_confirm = None
         self._save()
         if self.paused:
             # Drop the waiter now. Otherwise the server sits until the 90s
@@ -889,6 +1036,9 @@ class InterfaceWindow(QMainWindow):
                 return
             if session.consume_pause():
                 self.pause_from_mouse()
+            if session.consume_esc() and self.pending_confirm:
+                confirm.decide("canceled", "canceled by Esc")
+                self.pending_confirm = None
 
     def _clear_stale(self) -> None:
         self.office.cancel_all("refused: Interface restarted")
@@ -970,6 +1120,8 @@ class InterfaceWindow(QMainWindow):
         else:
             self.bridge_lab.setText("bridge: idle")
         self._poll_overlay()
+        self._poll_confirm()
+        self._poll_prompt()
         if self.compact and self.hud is not None:
             self.hud.refresh()
 
@@ -989,7 +1141,8 @@ class InterfaceWindow(QMainWindow):
         items = list(store.get("items") or [])
         if self.overlay is None:
             return
-        if items:
+        pointer = agent_cursor.load()
+        if items or pointer:
             try:
                 monitors = []
                 virtual = None
@@ -1008,9 +1161,48 @@ class InterfaceWindow(QMainWindow):
                 rect = self._primary_screen_rect()
             self.overlay.cover(*rect)
             self.overlay.set_items(items)
+            self.overlay.set_agent_cursor(pointer)
         else:
             self.overlay.set_items([])
+            self.overlay.set_agent_cursor(None)
         self._annotate_seq = int(store.get("seq") or 0)
+
+    def _poll_confirm(self) -> None:
+        record = confirm.pending()
+        self.pending_confirm = record
+        if record:
+            extra = ""
+            if record.get("mode") == "countdown":
+                extra = f" ({int(float(record.get('seconds') or 0))}s countdown)"
+            self.confirm_lab.setText(str(record.get("message") or "") + extra)
+            self.confirm_panel.show()
+            if self.compact and self.hud is not None:
+                self.hud.show()
+        else:
+            self.confirm_panel.hide()
+
+    def _poll_prompt(self) -> None:
+        heard = getattr(self, "_voice_text", None)
+        if heard:
+            self._voice_text = None
+            if self.compact and self.hud is not None and self.hud.prompt_open:
+                self.hud.prompt_edit.setText(heard)
+            else:
+                self.prompt_edit.setText(heard)
+            self.prompt_reply = ""
+            self._show_prompt_reply()
+        elif heard == "":
+            self._voice_text = None
+            self._show_prompt_reply()
+        if self._prompt_rid:
+            from .bridge_client import read_reply
+
+            reply = read_reply(self._prompt_rid)
+            if reply is not None:
+                snippet = reply if len(reply) <= 180 else reply[:179] + "…"
+                self.prompt_reply = snippet or "Grok Bot replied."
+                self._prompt_rid = ""
+                self._show_prompt_reply()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
@@ -1024,6 +1216,15 @@ class InterfaceWindow(QMainWindow):
             self._hotkey.unregister()
         except Exception:
             pass
+        if self._prompt_hotkey_ok:
+            try:
+                import ctypes
+
+                ctypes.windll.user32.UnregisterHotKey(int(self.winId()), hotkey.PROMPT_HOTKEY_ID)
+            except Exception:
+                pass
+        if self.pending_confirm:
+            confirm.decide("canceled", "refused: Interface closed")
         hooks.stop_hooks()
         if self.hud is not None:
             self.hud.hide()
@@ -1098,6 +1299,16 @@ def main() -> int:
         state.log_event("interface", "info", f"HUD hotkey {label}")
     except hotkey.HotkeyError as exc:
         state.log_event("interface", "error", str(exc))
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            mods, vk, _label = hotkey.parse_hotkey(hotkey.PROMPT_HOTKEY)
+            if ctypes.windll.user32.RegisterHotKey(int(win.winId()), hotkey.PROMPT_HOTKEY_ID, mods | hotkey.MOD_NOREPEAT, vk):
+                win._prompt_hotkey_ok = True
+                state.log_event("interface", "info", "prompt hotkey ctrl+d")
+        except Exception as exc:
+            state.log_event("interface", "error", f"prompt hotkey: {exc}")
     hooks.install_hooks(watch_mouse=win.watching_mouse)
     install_hotkey_filter(app, win)
     return app.exec()

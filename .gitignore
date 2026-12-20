@@ -39,6 +39,9 @@ gui.json
 last_shot.json
 annotations.json
 overlay_capture.json
+speed.json
+confirm.json
+agent_cursor.json
 .smoke_ws/
 
 # Editors and OS

@@ -147,6 +147,7 @@ class HookSession:
         self._ms_proc = None
         self.pending_kill = False
         self.pending_pause = False
+        self.pending_esc = False
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -187,6 +188,8 @@ class HookSession:
                         down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
                         up = msg in (WM_KEYUP, WM_SYSKEYUP)
                         if down or up:
+                            if down and not injected:
+                                self.pending_esc = True
                             if self.esc.on_esc(time.monotonic(), down, injected=injected):
                                 self.pending_kill = True
                                 if self.on_double_esc:
@@ -231,6 +234,11 @@ class HookSession:
     def consume_kill(self) -> bool:
         pending = self.pending_kill
         self.pending_kill = False
+        return pending
+
+    def consume_esc(self) -> bool:
+        pending = self.pending_esc
+        self.pending_esc = False
         return pending
 
     def consume_pause(self) -> bool:

@@ -111,6 +111,7 @@ def build_overlay_window():
         def __init__(self) -> None:
             super().__init__(None)
             self.items: list[dict] = []
+            self.agent_cursor: dict | None = None
             self.origin = (0, 0)
             self.exclude_from_capture = True
             self.setWindowTitle(OVERLAY_TITLE)
@@ -146,18 +147,26 @@ def build_overlay_window():
             self.origin = (int(left), int(top))
             self.setGeometry(int(left), int(top), max(1, int(width)), max(1, int(height)))
 
-        def set_items(self, items: list[dict]) -> None:
-            self.items = list(items or [])
-            if self.items:
+        def set_agent_cursor(self, cursor: dict | None) -> None:
+            self.agent_cursor = dict(cursor) if cursor else None
+            self._sync_visible()
+            self.update()
+
+        def _sync_visible(self) -> None:
+            if self.items or self.agent_cursor:
                 if not self.isVisible():
                     self.show()
                     self.apply_native()
             elif self.isVisible():
                 self.hide()
+
+        def set_items(self, items: list[dict]) -> None:
+            self.items = list(items or [])
+            self._sync_visible()
             self.update()
 
         def paintEvent(self, event) -> None:  # noqa: N802
-            if not self.items:
+            if not self.items and not self.agent_cursor:
                 return
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -207,6 +216,18 @@ def build_overlay_window():
                     painter.drawRoundedRect(box, 6, 6)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.drawText(box, int(Qt.AlignmentFlag.AlignCenter), text)
+            if self.agent_cursor:
+                cx = int(self.agent_cursor.get("x") or 0) - ox
+                cy = int(self.agent_cursor.get("y") or 0) - oy
+                age = max(0.0, now - float(self.agent_cursor.get("ts") or now))
+                radius = 10 + int(min(18, age * 16))
+                color = QColor("#67e8f9")
+                color.setAlphaF(max(0.15, 0.85 - age * 0.4))
+                painter.setPen(QPen(color, 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
+                painter.setBrush(color)
+                painter.drawEllipse(QRectF(cx - 3, cy - 3, 6, 6))
             painter.end()
 
     return OverlayWindow()

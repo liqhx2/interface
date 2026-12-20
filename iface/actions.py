@@ -583,31 +583,52 @@ def run(
 
     shot = state.load_last_shot()
     if kind in ("click", "move", "drag", "scroll"):
+        from . import cursor as agent_cursor
+        from . import speed as pace
+
+        timing = pace.timing()
         if screen_points is not None:
             pts = [tuple(point) for point in screen_points]
         else:
             pts = points_of(kind, a, shot)
+
+        def _glide(x: int, y: int, mark: str) -> None:
+            try:
+                start = H.cursor_pos()
+            except Exception:
+                start = (x, y)
+            path = pace.glide_points(start, (x, y), int(timing["move_steps"]))
+            pause = float(timing["move_pause"])
+            for px, py in path:
+                if should_cancel():
+                    return
+                H._set_cursor(px, py)
+                agent_cursor.show(px, py, mark)
+                if pause:
+                    time.sleep(pause)
+
         if kind == "click":
             sx, sy = pts[0]
-            H._set_cursor(sx, sy)
-            time.sleep(0.04)
+            _glide(sx, sy, "click")
+            time.sleep(float(timing["click_pause"]))
             H._click_button(a["button"], a["clicks"], before_down=lambda: _recheck_point(sx, sy))
+            agent_cursor.show(sx, sy, "click")
             return {"done": summarize(kind, a), "screen": [sx, sy]}
         if kind == "move":
-            H._set_cursor(*pts[0])
+            _glide(*pts[0], "move")
             return {"done": summarize(kind, a), "screen": list(pts[0])}
         if kind == "scroll":
             if pts:
-                H._set_cursor(*pts[0])
-                time.sleep(0.03)
+                _glide(*pts[0], "scroll")
+                time.sleep(float(timing["scroll_pause"]))
                 _recheck_point(*pts[0])
             else:
                 _recheck_point(*H.cursor_pos())
             H._mouse_event(H._WHEEL, a["dy"] * 120)
             return {"done": summarize(kind, a)}
         (sx, sy), (sx2, sy2) = pts
-        H._set_cursor(sx, sy)
-        time.sleep(0.04)
+        _glide(sx, sy, "drag")
+        time.sleep(float(timing["click_pause"]))
         _recheck_point(sx, sy)
         H._mouse_event(H._LEFTDOWN)
         released = False
@@ -617,8 +638,10 @@ def run(
                 if should_cancel():
                     return {"done": "drag cancelled by the kill switch"}
                 t = i / steps
-                H._set_cursor(int(sx + (sx2 - sx) * t), int(sy + (sy2 - sy) * t))
-                time.sleep(0.01)
+                nx, ny = int(sx + (sx2 - sx) * t), int(sy + (sy2 - sy) * t)
+                H._set_cursor(nx, ny)
+                agent_cursor.show(nx, ny, "drag")
+                time.sleep(float(timing["drag_pause"]))
             _recheck_point(sx2, sy2)
         except ActionError:
             # Do not drop on the blocked point: go back to the start, then release.
@@ -634,7 +657,10 @@ def run(
         return {"done": summarize(kind, a), "screen": [[sx, sy], [sx2, sy2]]}
 
     if kind == "type":
-        return {"done": H._type_text(a["text"], should_cancel, before_key=lambda: _recheck_focus("type"))}
+        from . import speed as pace
+
+        delay = float(pace.timing()["type_delay"])
+        return {"done": H._type_text(a["text"], should_cancel, before_key=lambda: _recheck_focus("type"), delay=delay)}
     if kind == "paste":
         return {"done": H.paste_text(a["text"], before_key=lambda: _recheck_focus("paste"))}
     if kind == "key":

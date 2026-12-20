@@ -17,6 +17,8 @@ MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 HOTKEY_ID = 0x1FCE
+PROMPT_HOTKEY_ID = 0x1FCF
+PROMPT_HOTKEY = "ctrl+d"
 
 DEFAULT_HOTKEY = "ctrl+space"
 FALLBACK_HOTKEYS = ("ctrl+shift+space", "ctrl+alt+space", "ctrl+alt+i")

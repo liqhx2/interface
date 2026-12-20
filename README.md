@@ -87,6 +87,8 @@ Interface is closed, paused, or killed.
 > request expires after 90 seconds. Never try to approve your own actions.
 > Use `interface-cli annotate` to draw click-through guides (circle, rect, arrow,
 > point, label). Annotations never click or type and need no approval.
+> Use `interface-cli batch` for a short sequence and `interface-cli confirm`
+> before a risky step. `paste` cannot go inside a batch.
 > If you can read the user's Grok Bot plan usage, push it with
 > `interface-cli usage set <percent> --resets <ISO8601>` (and optionally
 > `--label`) so the window can show it as Queue usage. `usage show` and
@@ -104,6 +106,8 @@ Interface is closed, paused, or killed.
 | `focus TITLE` | bring a window to the front |
 | `wait --window T`, `--gone T`, `--focused T`, `--text S [--in T]` | block until that window or UI Automation text matches (`--timeout`, `--regex`, `--exact`) |
 | `annotate circle\|rect\|arrow\|point\|label …`, `annotate remove --id ID`, `annotate clear` | draw click-through overlays (no approval; never clicks or types) |
+| `batch --file F` / `--stdin` / `--steps JSON` | run several steps in one call; stops on Kill, Pause, mouse takeover, timeout, hit-test refusal, or a denied confirm |
+| `confirm --message T [--seconds N] [--mode wait\|countdown]` | HUD/window review with Continue and Cancel; never clicks or types |
 | `click X Y [--button right] [--double]` | click at a point of the last screenshot |
 | `move X Y`, `drag X Y X2 Y2` | move the pointer, or left-drag |
 | `scroll --dy N [--at X Y]` | wheel notches (negative scrolls down) |
@@ -161,7 +165,9 @@ The desktop primitives (screenshot, mouse, keyboard, window lookup) ship inside 
   `click X Y [--button right] [--double] [--screen]`, `move`, `drag X Y X2 Y2`, `scroll --dy N [--at X Y]`,
   `type TEXT|--text-file F|--stdin`, `paste ...`, `key "ctrl+s"`, `focus TITLE`,
   `bridge list|pull [--wait S]|reply --id ID (--text|--text-file|--stdin)`,
-  `annotate circle|rect|arrow|point|label …`, `annotate remove --id ID`, `annotate clear`.
+  `annotate circle|rect|arrow|point|label …`, `annotate remove --id ID`, `annotate clear`,
+  `batch --file F|--stdin|--steps JSON`, `confirm --message T [--seconds N] [--mode wait|countdown]`.
+  Pass `--speed deliberate|balanced|fast` on any call to override the window's pacing.
 - Coordinates are pixels in the last screenshot. Pass `--screen` to use raw screen pixels.
 
 ## Compact HUD, kill switch, and mouse takeover
@@ -187,6 +193,32 @@ immediately and does not fight the cursor. Moves tagged with Interface's
 `dwExtraInfo` marker are ignored, as is 1–2 px desk vibration. The window and
 HUD show `PAUSED · mouse` until you Resume. `Pause on mouse move` is on by
 default and can be turned off in the window.
+
+## Batch, confirm, speed, and the HUD prompt
+
+**`batch`.** One approval covers the listed steps when approve-each is on.
+The window shows the whole sequence. `paste` is refused inside a batch so
+Windows Hello still applies. Each click, key, and type still hit-tests and
+re-checks the foreground. The JSON result includes `completed`, `results`,
+and `reason` if the batch stops early.
+
+```
+interface-cli batch --steps "[{\"kind\":\"click\",\"x\":640,\"y\":360},{\"kind\":\"confirm\",\"message\":\"Send?\"},{\"kind\":\"key\",\"keys\":\"enter\"}]"
+```
+
+**`confirm`.** Shows a review banner on the window and HUD. Default mode is
+`wait` (Continue or Cancel). `--mode countdown --seconds 5` continues on its
+own unless you Cancel. Cancel, Pause, KILL, Esc, or mouse takeover returns
+exit 2. Confirm does not replace approve-each or Hello.
+
+**Speed.** The window and HUD offer `deliberate`, `balanced`, and `fast`.
+The overlay draws a short click-through ripple at the agent pointer; it is
+excluded from screenshots and hit-testing.
+
+**HUD prompt.** `Ask` or `Ctrl+D` opens a slim prompt bar. Send writes a
+request into the bridge mailbox. The HUD shows the reply snippet when
+`bridge reply` arrives. Mic uses Windows speech recognition when it is
+installed; otherwise type the prompt. No cloud keys are used.
 
 ## Screenshot size and coordinate spaces
 
