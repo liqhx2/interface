@@ -30,7 +30,26 @@ _VK = {
     "tab": 0x09,
     "enter": 0x0D,
     "return": 0x0D,
+    "right-alt": 0xA5,
+    "ralt": 0xA5,
+    "rightalt": 0xA5,
+    "right-ctrl": 0xA3,
+    "rctrl": 0xA3,
+    "rightctrl": 0xA3,
+    "right-shift": 0xA1,
+    "rshift": 0xA1,
 }
+_PTT_SINGLE = {
+    "right-alt": (0xA5, "right-alt"),
+    "ralt": (0xA5, "right-alt"),
+    "rightalt": (0xA5, "right-alt"),
+    "right-ctrl": (0xA3, "right-ctrl"),
+    "rctrl": (0xA3, "right-ctrl"),
+    "rightctrl": (0xA3, "right-ctrl"),
+    "right-shift": (0xA1, "right-shift"),
+    "rshift": (0xA1, "right-shift"),
+}
+DEFAULT_PTT = "right-alt"
 for _i, _ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
     _VK[_ch] = 0x41 + _i
 for _i in range(1, 13):
@@ -79,6 +98,35 @@ def parse_hotkey(text: str) -> tuple[int, int, str]:
         label.append("win")
     label.append(key)
     return mods, _VK[key], "+".join(label)
+
+
+def parse_ptt_hotkey(text: str) -> tuple[int, int, str]:
+    """Return (modifiers, vk, label) for a push-to-talk key or chord.
+
+    Single keys such as ``right-alt`` are allowed. Chords reuse ``parse_hotkey``.
+    """
+    raw = str(text or "").strip().lower().replace(" ", "")
+    if not raw:
+        raise HotkeyError("push-to-talk hotkey is empty")
+    compact = raw.replace("-", "").replace("+", "")
+    if raw in _PTT_SINGLE:
+        vk, label = _PTT_SINGLE[raw]
+        return 0, vk, label
+    if compact in {k.replace("-", "") for k in _PTT_SINGLE}:
+        for key, (vk, label) in _PTT_SINGLE.items():
+            if key.replace("-", "") == compact:
+                return 0, vk, label
+    return parse_hotkey(raw)
+
+
+def preferred_ptt(override: str | None = None) -> str:
+    text = (override if override is not None else os.environ.get("INTERFACE_PTT_HOTKEY", "")).strip()
+    if text:
+        try:
+            return parse_ptt_hotkey(text)[2]
+        except HotkeyError:
+            return DEFAULT_PTT
+    return DEFAULT_PTT
 
 
 def preferred_hotkey(override: str | None = None) -> str:

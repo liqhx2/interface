@@ -53,7 +53,7 @@ def test_packaging_spec_uses_interface_icon_and_pyside6():
     text = (ROOT / "interface.spec").read_text(encoding="utf-8")
     assert "assets/interface.ico" in text
     assert "assets/interface.png" in text
-    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi", "iface.wait", "iface.hud", "iface.overlay", "iface.annotate", "iface.hooks", "iface.hotkey", "iface.batch", "iface.confirm", "iface.speed", "iface.voice", "iface.cursor"):
+    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi", "iface.wait", "iface.hud", "iface.overlay", "iface.annotate", "iface.hooks", "iface.hotkey", "iface.batch", "iface.confirm", "iface.speed", "iface.voice", "iface.cursor", "iface.settings", "iface.direct_agent"):
         assert name in text
     assert "rth_boot.py" in text
     assert "PySide6.QtWidgets" in text

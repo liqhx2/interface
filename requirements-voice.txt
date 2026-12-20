@@ -1,0 +1,6 @@
+# Optional local speech-to-text. Interface still runs without these:
+# click-to-dictate falls back to Windows System.Speech, and push-to-talk
+# reports a clear error if capture or Whisper is missing.
+faster-whisper>=1.0.0
+sounddevice>=0.4.6
+numpy>=1.24

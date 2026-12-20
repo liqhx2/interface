@@ -1,10 +1,12 @@
-"""Global Esc-Esc kill and human mouse-takeover detection.
+"""Global Esc-Esc kill, mouse-takeover, and push-to-talk detection.
 
 The detectors are plain Python so tests can feed them events without a
 keyboard, a mouse, or Windows. On Windows the GUI installs WH_KEYBOARD_LL
 and WH_MOUSE_LL hooks that call those detectors. Single Esc presses are
 never swallowed. Injected Interface input is ignored via the existing
-``dwExtraInfo`` marker (and the LL injected flags).
+``dwExtraInfo`` marker (and the LL injected flags). Push-to-talk observes
+the configured key; chord triggers may swallow the final key so it is not
+typed, but Esc and ordinary typing stay untouched.
 """
 from __future__ import annotations
 
@@ -27,6 +29,21 @@ WM_MOUSEMOVE = 0x0200
 LLKHF_INJECTED = 0x00000010
 LLMHF_INJECTED = 0x00000001
 HC_ACTION = 0
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+VK_LSHIFT = 0xA0
+VK_RSHIFT = 0xA1
+VK_LCONTROL = 0xA2
+VK_RCONTROL = 0xA3
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
+_CTRL_VKS = {VK_CONTROL, VK_LCONTROL, VK_RCONTROL}
+_SHIFT_VKS = {VK_SHIFT, VK_LSHIFT, VK_RSHIFT}
+_ALT_VKS = {VK_MENU, VK_LMENU, VK_RMENU}
+_WIN_VKS = {VK_LWIN, VK_RWIN}
 
 
 class DoubleEscDetector:
@@ -101,6 +118,95 @@ class MouseTakeoverDetector:
         return (dx * dx + dy * dy) >= limit
 
 
+class PushToTalkDetector:
+    """Hold-to-talk state machine: idle -> listening -> idle on release.
+
+    ``start`` fires once on the matching key-down. ``stop`` fires on key-up.
+    Key-repeat is ignored. Injected keys never start a session. Esc while
+    listening returns ``cancel`` and does not swallow the Esc.
+    """
+
+    def __init__(self, spec: str = "right-alt") -> None:
+        from .hotkey import parse_ptt_hotkey
+
+        self.set_hotkey(spec)
+        self.listening = False
+        self._held = False
+        self.ctrl = False
+        self.shift = False
+        self.alt = False
+        self.win = False
+
+    def set_hotkey(self, spec: str) -> None:
+        from .hotkey import parse_ptt_hotkey
+
+        mods, vk, label = parse_ptt_hotkey(spec)
+        self.mods = int(mods)
+        self.vk = int(vk)
+        self.label = label
+        self.chord = bool(mods)
+
+    def reset(self) -> None:
+        self.listening = False
+        self._held = False
+
+    def _mod_event(self, vk: int, down: bool) -> None:
+        if vk in _CTRL_VKS:
+            self.ctrl = bool(down)
+        elif vk in _SHIFT_VKS:
+            self.shift = bool(down)
+        elif vk in _ALT_VKS:
+            self.alt = bool(down)
+        elif vk in _WIN_VKS:
+            self.win = bool(down)
+
+    def _mods_match(self) -> bool:
+        from .hotkey import MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN
+
+        if (self.mods & MOD_CONTROL) and not self.ctrl:
+            return False
+        if (self.mods & MOD_SHIFT) and not self.shift:
+            return False
+        if (self.mods & MOD_ALT) and not self.alt:
+            return False
+        if (self.mods & MOD_WIN) and not self.win:
+            return False
+        return True
+
+    def swallows(self, vk: int) -> bool:
+        """True when a chord trigger key should not reach the focused app."""
+        return bool(self.chord and int(vk) == self.vk and (self.listening or self._mods_match()))
+
+    def on_key(self, vk: int, down: bool, *, injected: bool = False) -> str | None:
+        code = int(vk)
+        self._mod_event(code, down)
+        if injected:
+            return None
+        if code == VK_ESCAPE and down and self.listening:
+            self.reset()
+            return "cancel"
+        if code != self.vk:
+            if self.listening and self.chord and not self._mods_match() and not down:
+                self.reset()
+                return "stop"
+            return None
+        if down:
+            if self._held:
+                return None
+            if self.chord and not self._mods_match():
+                return None
+            self._held = True
+            if self.listening:
+                return None
+            self.listening = True
+            return "start"
+        self._held = False
+        if self.listening:
+            self.listening = False
+            return "stop"
+        return None
+
+
 def should_watch_mouse(
     *,
     enabled: bool,
@@ -135,12 +241,16 @@ class HookSession:
         on_double_esc: Callable[[], None] | None = None,
         on_mouse_takeover: Callable[[], None] | None = None,
         watch_mouse: Callable[[], bool] | None = None,
+        on_ptt: Callable[[str], None] | None = None,
+        ptt_hotkey: str = "right-alt",
     ) -> None:
         self.on_double_esc = on_double_esc
         self.on_mouse_takeover = on_mouse_takeover
         self.watch_mouse = watch_mouse or (lambda: False)
+        self.on_ptt = on_ptt
         self.esc = DoubleEscDetector()
         self.mouse = MouseTakeoverDetector()
+        self.ptt = PushToTalkDetector(ptt_hotkey)
         self._kb = None
         self._ms = None
         self._kb_proc = None
@@ -148,6 +258,7 @@ class HookSession:
         self.pending_kill = False
         self.pending_pause = False
         self.pending_esc = False
+        self.pending_ptt = ""
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -184,9 +295,10 @@ class HookSession:
                     info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     injected = bool(int(info.flags) & LLKHF_INJECTED) or is_injected_extra(int(info.dwExtraInfo or 0))
                     msg = int(wparam)
-                    if int(info.vkCode) == VK_ESCAPE:
-                        down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
-                        up = msg in (WM_KEYUP, WM_SYSKEYUP)
+                    down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                    up = msg in (WM_KEYUP, WM_SYSKEYUP)
+                    vk = int(info.vkCode)
+                    if vk == VK_ESCAPE:
                         if down or up:
                             if down and not injected:
                                 self.pending_esc = True
@@ -194,6 +306,14 @@ class HookSession:
                                 self.pending_kill = True
                                 if self.on_double_esc:
                                     self.on_double_esc()
+                    if down or up:
+                        event = self.ptt.on_key(vk, down, injected=injected)
+                        if event:
+                            self.pending_ptt = event
+                            if self.on_ptt:
+                                self.on_ptt(event)
+                        if down and not injected and self.ptt.swallows(vk):
+                            return 1
             except Exception:
                 pass
             return user32.CallNextHookEx(self._kb, ncode, wparam, lparam)
@@ -240,6 +360,15 @@ class HookSession:
         pending = self.pending_esc
         self.pending_esc = False
         return pending
+
+    def consume_ptt(self) -> str:
+        pending = self.pending_ptt
+        self.pending_ptt = ""
+        return pending
+
+    def set_ptt_hotkey(self, spec: str) -> None:
+        self.ptt.set_hotkey(spec)
+        self.ptt.reset()
 
     def consume_pause(self) -> bool:
         pending = self.pending_pause
