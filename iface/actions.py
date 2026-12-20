@@ -108,6 +108,7 @@ def validate(kind: str, args: dict) -> dict:
             a.pop("monitor", None)
         if a.get("window") and a.get("monitor"):
             raise ActionError("use either --window or --monitor, not both")
+        a["include_overlay"] = bool(a.get("include_overlay"))
     a["screen"] = bool(a.get("screen"))
     space = a.get("space")
     if space not in (None, ""):
@@ -214,6 +215,8 @@ def summarize(kind: str, a: dict) -> str:
             size += f", max width {a['max_width']}"
         if a.get("scale"):
             size += f", scale {a['scale']:g}"
+        if a.get("include_overlay"):
+            size += ", with overlay"
         return f"screenshot of {target}{size}"
     if kind == "windows":
         return "list open window titles"
@@ -268,9 +271,16 @@ def points_of(kind: str, a: dict, shot: dict | None) -> list[tuple[int, int]]:
 
 
 def _is_interface_hwnd(hwnd: int, beat: state.Heartbeat) -> bool:
-    """True when hwnd is Interface, a root it owns, or any window in its process."""
+    """True when hwnd is Interface, a root it owns, or any window in its process.
+
+    The click-through annotation overlay belongs to the Interface process but
+    must not count as a hit: mouse events pass through it to the real window.
+    """
     hwnd = int(hwnd or 0)
     if not hwnd:
+        return False
+    overlay = int(getattr(beat, "overlay_hwnd", 0) or 0)
+    if overlay and hwnd == overlay:
         return False
     if beat.hwnd and hwnd == int(beat.hwnd):
         return True
@@ -282,6 +292,8 @@ def _is_interface_hwnd(hwnd: int, beat: state.Heartbeat) -> bool:
         return True
     if beat.hwnd and root == int(beat.hwnd):
         return True
+    if overlay and (root == overlay or hwnd == overlay):
+        return False
     if beat.pid and int(H.window_process_id(root) or H.window_process_id(hwnd) or 0) == int(beat.pid):
         return True
     return False
@@ -457,6 +469,20 @@ def _need_windows() -> None:
         raise ActionError("this action needs Windows")
 
 
+def _wait_overlay_capture(include: bool, timeout: float = 1.2) -> None:
+    """Ask the GUI to include or exclude the overlay from the next capture."""
+    from .annotate import request_overlay_capture
+
+    request_overlay_capture(include)
+    deadline = time.time() + max(0.2, float(timeout))
+    while time.time() < deadline:
+        beat = state.Heartbeat.load()
+        if bool(beat.overlay_in_capture) == bool(include):
+            return
+        time.sleep(0.05)
+    # Capture anyway: exclusion is best-effort on older Windows.
+
+
 def set_dpi_aware() -> str | None:
     """Per-monitor v2, with fallbacks, so capture and input share physical pixels."""
     from .dpi import set_process_dpi_aware
@@ -521,7 +547,14 @@ def run(
             monitor_index = int(chosen["index"])
         mw, sc = a.get("max_width"), a.get("scale")
         size_for = (lambda vw, vh: shot_size(vw, vh, max_width=mw, scale=sc)) if (mw or sc) else None
-        shot = H.capture_screen(region, mark_cursor=not a.get("no_cursor"), size_for=size_for)
+        include_overlay = bool(a.get("include_overlay"))
+        if include_overlay:
+            _wait_overlay_capture(True)
+        try:
+            shot = H.capture_screen(region, mark_cursor=not a.get("no_cursor"), size_for=size_for)
+        finally:
+            if include_overlay:
+                _wait_overlay_capture(False)
         src_path = Path(shot.attachment["path"])
         dest = Path(out) if out else state.home() / "shots" / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
         dest.parent.mkdir(parents=True, exist_ok=True)

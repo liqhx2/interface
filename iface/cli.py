@@ -68,6 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="save the image exactly N px wide (capped at the physical width), aspect kept")
     sh.add_argument("--scale", type=float, default=0.0, metavar="F",
                     help="F times the default size (default long edge 1280; 0.8 -> 1024x576 on 16:9)")
+    sh.add_argument("--include-overlay", action="store_true",
+                    help="include annotate drawings (excluded from screenshots by default)")
 
     sub.add_parser("windows", help="list visible window titles")
 
@@ -118,6 +120,33 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--regex", action="store_true", help="patterns are regular expressions (case-insensitive)")
     w.add_argument("--exact", action="store_true", help="match the whole string, not a substring")
 
+    an = sub.add_parser("annotate", help="draw click-through overlays; never clicks or types")
+    ans = an.add_subparsers(dest="annotate_cmd", required=True)
+
+    def annotate_style(sp, *, points=("x", "y"), text=False, radius=False):
+        xy(sp, points)
+        sp.add_argument("--color", default="", help="name or #RRGGBB")
+        sp.add_argument("--ttl", type=float, default=0.0, help="seconds until the drawing fades (0 = stay)")
+        sp.add_argument("--id", default="", help="reuse an id to move or restyle that drawing")
+        sp.add_argument("--monitor", default="", help="cover one monitor: 1 is the leftmost, or 'primary'")
+        if radius:
+            sp.add_argument("--radius", type=float, default=28, help="circle radius in the same coordinate space")
+        if text:
+            sp.add_argument("--text", required=True, help="callout text")
+
+    annotate_style(ans.add_parser("circle", help="ring around x y"), radius=True)
+    annotate_style(ans.add_parser("ring", help="alias of circle"), radius=True)
+    annotate_style(ans.add_parser("rect", help="box from x y to x2 y2"), points=("x", "y", "x2", "y2"))
+    annotate_style(ans.add_parser("box", help="alias of rect"), points=("x", "y", "x2", "y2"))
+    annotate_style(ans.add_parser("arrow", help="arrow from x y to x2 y2"), points=("x", "y", "x2", "y2"))
+    annotate_style(ans.add_parser("point", help="ripple at x y"))
+    annotate_style(ans.add_parser("ripple", help="alias of point"))
+    annotate_style(ans.add_parser("label", help="floating text at x y"), text=True)
+    annotate_style(ans.add_parser("callout", help="alias of label"), text=True)
+    rm = ans.add_parser("remove", help="remove one annotation by id")
+    rm.add_argument("--id", required=True)
+    ans.add_parser("clear", help="remove every annotation")
+
     b = sub.add_parser("bridge", help="the Grok Bot (bridge) provider mailbox")
     bs = b.add_subparsers(dest="bridge_cmd", required=True)
     bs.add_parser("list", help="open requests")
@@ -138,7 +167,8 @@ def action_args(ns: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     cmd = ns.cmd
     if cmd == "screenshot":
         return cmd, {"window": ns.window, "monitor": ns.monitor, "no_cursor": ns.no_cursor,
-                     "controls": ns.controls, "max_width": ns.max_width, "scale": ns.scale}
+                     "controls": ns.controls, "max_width": ns.max_width, "scale": ns.scale,
+                     "include_overlay": ns.include_overlay}
     if cmd == "windows":
         return cmd, {}
     if cmd == "click":
@@ -390,6 +420,59 @@ def cmd_status(_ns) -> int:
             "ready": state.gate(c, b) is None,
             "home": str(state.home()),
             "last_shot": state.load_last_shot(),
+            "pause_reason": b.pause_reason if c.paused else "",
+            "compact": bool(b.compact),
+        },
+        EXIT_OK,
+    )
+
+
+def cmd_annotate(ns: argparse.Namespace) -> int:
+    """Draw or clear click-through overlays. Read-only: no approval, no input."""
+    from .annotate import AnnotateError, apply, summarize, validate
+
+    why = state.gate(state.Control.load(), state.Heartbeat.load())
+    if why:
+        return _emit({"ok": False, "refused": why}, EXIT_REFUSED)
+    raw: dict[str, Any] = {}
+    cmd = ns.annotate_cmd
+    if cmd not in {"clear", "remove"}:
+        raw = {
+            "x": ns.x,
+            "y": ns.y,
+            "screen": ns.screen,
+            "space": ns.space,
+            "color": ns.color,
+            "ttl": ns.ttl,
+            "id": ns.id,
+            "monitor": ns.monitor,
+        }
+        if hasattr(ns, "x2"):
+            raw["x2"], raw["y2"] = ns.x2, ns.y2
+        if hasattr(ns, "radius"):
+            raw["radius"] = ns.radius
+        if hasattr(ns, "text"):
+            raw["text"] = ns.text
+    elif cmd == "remove":
+        raw = {"id": ns.id}
+    try:
+        command = validate(cmd, raw)
+        if command.get("op") == "upsert" and not command.get("screen"):
+            shot = state.load_last_shot()
+        else:
+            shot = state.load_last_shot()
+        store = apply(command, shot=shot)
+    except (AnnotateError, actions.ActionError) as exc:
+        state.log_event("annotate", "error", str(exc), raw)
+        return _emit({"ok": False, "error": str(exc)}, EXIT_ERR)
+    detail = summarize(command)
+    state.log_event("annotate", "done", detail, raw)
+    return _emit(
+        {
+            "ok": True,
+            "done": detail,
+            "id": command.get("id"),
+            "count": len(store.get("items") or []),
         },
         EXIT_OK,
     )
@@ -457,6 +540,8 @@ def _main(argv: list[str] | None) -> int:
         return cmd_bridge(ns)
     if ns.cmd == "wait":
         return cmd_wait(ns)
+    if ns.cmd == "annotate":
+        return cmd_annotate(ns)
     return cmd_action(ns)
 
 

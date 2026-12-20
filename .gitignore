@@ -37,6 +37,8 @@ log.jsonl
 control.json
 gui.json
 last_shot.json
+annotations.json
+overlay_capture.json
 .smoke_ws/
 
 # Editors and OS

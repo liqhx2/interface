@@ -2291,12 +2291,33 @@ def window_process_id(hwnd: int) -> int:
 
 
 def window_root_at_point(x: int, y: int) -> int:
-    """Root window under a physical screen point."""
+    """Root window under a physical screen point.
+
+    The click-through annotation overlay is skipped so hit-testing still
+    sees the window underneath. A failed lookup still returns 0.
+    """
     user32 = _user32()
     _set_api(user32.WindowFromPoint, [wintypes.POINT], wintypes.HWND)
     hwnd = int(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
     if not hwnd:
         return 0
+    overlay = 0
+    try:
+        from .state import Heartbeat
+
+        overlay = int(Heartbeat.load().overlay_hwnd or 0)
+    except Exception:
+        overlay = 0
+    try:
+        from .overlay import is_overlay_hwnd, window_below_point
+
+        if is_overlay_hwnd(hwnd, overlay) or (overlay and root_hwnd(hwnd) == overlay):
+            below = window_below_point(int(x), int(y), {hwnd, overlay, root_hwnd(hwnd)})
+            hwnd = int(below or 0)
+            if not hwnd:
+                return 0
+    except Exception:
+        pass
     return root_hwnd(hwnd)
 
 

@@ -447,7 +447,7 @@ def test_cli_screenshot_passes_size_options(no_real_input, capsys):
     code, out = run_cli(["screenshot", "--max-width", "1024"], capsys)
     assert code == 0
     assert no_real_input[-1] == ("screenshot", {"window": "", "no_cursor": False, "controls": False,
-                                                "max_width": 1024, "screen": False})
+                                                "max_width": 1024, "include_overlay": False, "screen": False})
     code, out = run_cli(["screenshot", "--scale", "0.8"], capsys)
     assert no_real_input[-1][1]["scale"] == 0.8 and "max_width" not in no_real_input[-1][1]
 

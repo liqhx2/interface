@@ -53,7 +53,7 @@ def test_packaging_spec_uses_interface_icon_and_pyside6():
     text = (ROOT / "interface.spec").read_text(encoding="utf-8")
     assert "assets/interface.ico" in text
     assert "assets/interface.png" in text
-    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi", "iface.wait"):
+    for name in ("iface.hands", "iface.media", "iface.paths", "iface.bridge_client", "iface.identity", "iface.usage", "iface.stdio", "iface.dpi", "iface.wait", "iface.hud", "iface.overlay", "iface.annotate", "iface.hooks", "iface.hotkey"):
         assert name in text
     assert "rth_boot.py" in text
     assert "PySide6.QtWidgets" in text
@@ -117,7 +117,7 @@ def test_cli_protocol_surface_is_unchanged():
                 },
             },
             "screenshot": {
-                "options": [("--out",), ("--window",), ("--monitor",), ("--no-cursor",), ("--controls",), ("--max-width",), ("--scale",)],
+                "options": [("--out",), ("--window",), ("--monitor",), ("--no-cursor",), ("--controls",), ("--max-width",), ("--scale",), ("--include-overlay",)],
                 "positionals": [],
                 "commands": {},
             },
@@ -145,6 +145,23 @@ def test_cli_protocol_surface_is_unchanged():
                 "positionals": [],
                 "commands": {},
             },
+            "annotate": {
+                "options": [],
+                "positionals": [],
+                "commands": {
+                    "circle": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",), ("--radius",)], "positionals": ["x", "y"], "commands": {}},
+                    "ring": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",), ("--radius",)], "positionals": ["x", "y"], "commands": {}},
+                    "rect": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",)], "positionals": ["x", "y", "x2", "y2"], "commands": {}},
+                    "box": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",)], "positionals": ["x", "y", "x2", "y2"], "commands": {}},
+                    "arrow": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",)], "positionals": ["x", "y", "x2", "y2"], "commands": {}},
+                    "point": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",)], "positionals": ["x", "y"], "commands": {}},
+                    "ripple": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",)], "positionals": ["x", "y"], "commands": {}},
+                    "label": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",), ("--text",)], "positionals": ["x", "y"], "commands": {}},
+                    "callout": {"options": [("--screen",), ("--space",), ("--color",), ("--ttl",), ("--id",), ("--monitor",), ("--text",)], "positionals": ["x", "y"], "commands": {}},
+                    "remove": {"options": [("--id",)], "positionals": [], "commands": {}},
+                    "clear": {"options": [], "positionals": [], "commands": {}},
+                },
+            },
             "bridge": {
                 "options": [],
                 "positionals": [],
@@ -167,7 +184,7 @@ def test_status_json_keys_and_home(tmp_path, monkeypatch, capsys):
     line = capsys.readouterr().out.strip()
     payload = json.loads(line)
     assert code == 0
-    assert set(payload) == {"ok", "window_open", "paused", "killed", "approve_each", "ready", "home", "last_shot"}
+    assert set(payload) == {"ok", "window_open", "paused", "killed", "approve_each", "ready", "home", "last_shot", "pause_reason", "compact"}
     assert payload["ok"] is True and payload["window_open"] is False and payload["ready"] is False
     assert payload["home"] == str(home)
     assert payload["approve_each"] is True
